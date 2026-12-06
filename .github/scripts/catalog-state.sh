@@ -153,7 +153,7 @@ case "${1:-}" in
     slot=a
     if [[ "$active" == catalog-a.* ]]; then slot=b; fi
     if [[ ! -f "$state/exists" ]]; then
-      gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+      gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
         --prerelease --latest=false --title "$title" \
         --notes 'Automatische Checkpoints mit Bild-Hashes, Post-IDs, Indexdaten und Importfortschritt.'
       touch "$state/exists"
