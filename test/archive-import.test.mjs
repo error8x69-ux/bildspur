@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { exportSharedCatalog, openCatalog, runArchiveImport } from '../tools/catalog.mjs';
+import { catalogImportResumeAt, exportSharedCatalog, openCatalog, runArchiveImport } from '../tools/catalog.mjs';
 
 test('one verified session starts both archive ends and video discovery together', { timeout: 8000 }, async () => {
   const db = openCatalog(':memory:', { shared: true });
@@ -73,7 +73,7 @@ test('eight sections cover sparse archive IDs exactly once and only then declare
   db.prepare('INSERT INTO state(name, value) VALUES (?,?)').run('scan', JSON.stringify(feed));
   try {
     await runArchiveImport(db, {
-      session: 'archive-test', pages: 1, videoPages: 0, seconds: 18, report() {},
+      session: 'archive-test', pages: 1, videoPages: 0, archiveWorkers: 8, seconds: 18, report() {},
       decode: () => ({ data: Buffer.from([12, 31, 99, 255]), info: { width: 1, height: 1 } }),
       async request(value) {
         const url = new URL(value);
@@ -114,4 +114,28 @@ test('eight sections cover sparse archive IDs exactly once and only then declare
     assert.ok(out.startsWith(join(tmpdir(), 'bildspur-sections-')));
     rmSync(out, { recursive: true, force: true });
   }
+});
+
+test('one upstream rate limit releases waiting archive slots across all 64 workers', { timeout: 8000 }, async () => {
+  const db = openCatalog(':memory:', { shared: true });
+  const reports = [];
+  const feed = { newest: 100000, oldest: 98001 };
+  db.prepare('INSERT INTO state(name, value) VALUES (?,?)').run('scan', JSON.stringify(feed));
+  let archiveRequests = 0;
+  try {
+    await runArchiveImport(db, {
+      session: 'archive-test', pages: 2, seconds: 5, report: line => reports.push(line),
+      async request(value) {
+        const url = new URL(value);
+        if (url.pathname === '/api/user/ageVerified') return Response.json({ verified: true });
+        if (url.pathname === '/api/user/getExcludedFlags') return Response.json({ excludedFlags: [] });
+        archiveRequests++;
+        return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
+      },
+    });
+    assert.equal(archiveRequests, 1);
+    assert.ok(reports.some(line => line.startsWith('64 Archivcrawler')));
+    assert.ok(catalogImportResumeAt(db) > Date.now());
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM state WHERE name LIKE 'scan_section_%'").get().count, 0);
+  } finally { db.close(); }
 });

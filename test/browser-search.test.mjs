@@ -110,8 +110,17 @@ test('two unfinished archive cursors hide a date span that would imply continuou
   });
 });
 
-test('planned interior archive sections hide overall dates even before the oldest-first cursor exists', () => {
-  const coverage = { historyComplete: false, oldestId: 90, activeArchiveSections: 7 };
+test('image and video manifests preserve 62 interior sections alongside the two archive edges', async t => {
+  const coverage = { historyComplete: false, oldestId: 90, activeArchiveSections: 62 };
+  const image = { format, audience: 'shared', packs: [], count: 0, coverage };
+  const video = { format: videoFormat, sampleMs, audience: 'shared', packs: [], count: 0, coverage };
+  t.mock.method(globalThis, 'fetch', async () => Response.json(image));
+  assert.deepEqual((await loadManifest()).coverage, coverage);
+  assert.deepEqual(validateVideoCatalog(video).coverage, coverage);
+});
+
+test('62 interior archive sections hide overall dates even before the oldest-first cursor exists', () => {
+  const coverage = { historyComplete: false, oldestId: 90, activeArchiveSections: 62 };
   assert.deepEqual(archiveCoverageStatus(coverage), {
     notes: ['Historischer Index im Aufbau', 'Weitere Archivabschnitte im Aufbau'],
     showIndexedDates: false,

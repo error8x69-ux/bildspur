@@ -1,12 +1,19 @@
 import { addAbortListener } from 'node:events';
 import { setTimeout as wait } from 'node:timers/promises';
 
+const archiveDispatchers = new WeakMap();
+
 export class ArchivePausedError extends Error {
   constructor(resumeAt) {
     super('Der Archivimport ist vorübergehend pausiert.');
     this.name = 'ArchivePausedError';
     this.resumeAt = resumeAt;
   }
+}
+
+export function atArchiveDispatch(request, signal, start) {
+  const dispatch = archiveDispatchers.get(request);
+  return dispatch ? dispatch(signal, start) : start(request);
 }
 
 export function createArchiveFetch({
@@ -17,8 +24,7 @@ export function createArchiveFetch({
   let nextStart = -Infinity;
   let tail = Promise.resolve();
 
-  return (input, options) => new Promise((resolve, reject) => {
-    const signal = options?.signal === undefined ? input?.signal : options.signal;
+  const enqueue = (signal, start) => new Promise((resolve, reject) => {
     signal?.throwIfAborted();
     const listening = signal && addAbortListener(signal, () => reject(signal.reason));
     const stopListening = () => listening?.[Symbol.dispose]();
@@ -36,7 +42,7 @@ export function createArchiveFetch({
       stopListening();
       nextStart = clock() + intervalMs;
       // Only request starts are serialized. The next slot does not wait for this response.
-      Promise.resolve(request(input, options)).then(response => {
+      Promise.resolve(start()).then(response => {
         if (response.status === 429) onRateLimit(response.headers.get('retry-after'));
         return response;
       }).then(resolve, reject);
@@ -45,4 +51,11 @@ export function createArchiveFetch({
       reject(error);
     });
   });
+
+  const paced = (input, options) => enqueue(
+    options?.signal === undefined ? input?.signal : options.signal,
+    () => request(input, options),
+  );
+  archiveDispatchers.set(paced, (signal, start) => enqueue(signal, () => start(request)));
+  return paced;
 }

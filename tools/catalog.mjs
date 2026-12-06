@@ -9,7 +9,8 @@ import { encodePersonalHeader } from '../site/personal-index.mjs';
 import { ageRestrictedFlags, allFlags, isPr0Flags, publicFlags } from '../site/pr0-flags.mjs';
 import { fingerprintsForIndexCrops } from '../site/query-variants.mjs';
 import { encodeVideoPack, maxVideoFrames, maxVideoPackBytes, sampleMs, validateVideoCatalog, videoFormat } from '../site/video-format.mjs';
-import { ArchivePausedError, createArchiveFetch } from './archive-pacer.mjs';
+import { ArchivePausedError, atArchiveDispatch, createArchiveFetch } from './archive-pacer.mjs';
+import { expandArchiveSectionPlan } from './archive-section-plan.mjs';
 import { requireVideoTools, sampleVideo } from './video-import.mjs';
 
 const project = fileURLToPath(new URL('../', import.meta.url));
@@ -26,7 +27,7 @@ const personalSchema = 2;
 const sharedSchema = 3;
 const packSize = 125000;
 const sharedPackSize = 50000;
-const archiveSectionCount = 8;
+const archiveSectionCount = 64;
 const cropBlobBytes = cropRowBytes - rowBytes;
 const cropWordCount = cropBlobBytes / Uint32Array.BYTES_PER_ELEMENT;
 const imagePath = /^\d{4}\/\d{2}\/\d{2}\/[A-Za-z0-9_-]+\.(?:jpe?g|png|webp|avif|bmp)$/i;
@@ -142,19 +143,21 @@ function decodeHashBlob(blob) {
 async function get(url, request, deadline, accept, { cookie, redirect } = {}) {
   const headers = { Accept: accept, 'User-Agent': 'Bildspur/1.0 (image index)' };
   if (cookie) headers.Cookie = cookie;
-  if (accept !== 'video/*') {
-    const timeout = AbortSignal.timeout(20000);
-    const signal = deadline ? AbortSignal.any([timeout, deadline]) : timeout;
-    return request(url, { signal, headers, redirect });
-  }
-  const timeout = new AbortController();
-  const signal = deadline ? AbortSignal.any([timeout.signal, deadline]) : timeout.signal;
-  const timer = setTimeout(() => timeout.abort(new DOMException('Zeitlimit für Videoantwort erreicht.', 'TimeoutError')), 20000);
-  try {
-    return await request(url, { signal, headers, redirect });
-  } finally {
-    clearTimeout(timer);
-  }
+  return atArchiveDispatch(request, deadline, async dispatch => {
+    if (accept !== 'video/*') {
+      const timeout = AbortSignal.timeout(20000);
+      const signal = deadline ? AbortSignal.any([timeout, deadline]) : timeout;
+      return dispatch(url, { signal, headers, redirect });
+    }
+    const timeout = new AbortController();
+    const signal = deadline ? AbortSignal.any([timeout.signal, deadline]) : timeout.signal;
+    const timer = setTimeout(() => timeout.abort(new DOMException('Zeitlimit für Videoantwort erreicht.', 'TimeoutError')), 20000);
+    try {
+      return await dispatch(url, { signal, headers, redirect });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
 }
 
 const cookieValue = /^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+$/;
@@ -352,6 +355,35 @@ function imageRequestSlots(db, delay, now) {
     });
     ready = slot.catch(() => {});
     return slot;
+  };
+}
+
+function archivePageSlots(limit) {
+  let active = 0;
+  const pending = [];
+
+  function release() {
+    const next = pending.shift();
+    if (next) {
+      next.signal.removeEventListener('abort', next.abort);
+      next.resolve(release);
+    } else active--;
+  }
+
+  return function reserve(signal) {
+    signal.throwIfAborted();
+    if (active < limit) {
+      active++;
+      return Promise.resolve(release);
+    }
+    return new Promise((resolve, reject) => {
+      const entry = { resolve, signal, abort() {
+        pending.splice(pending.indexOf(entry), 1);
+        reject(signal.reason);
+      } };
+      pending.push(entry);
+      signal.addEventListener('abort', entry.abort, { once: true });
+    });
   };
 }
 
@@ -587,7 +619,7 @@ export async function scanArchivePages(db, options = {}) {
 }
 
 async function crawlImageArchive(db, { pages, request = fetch, decode, delay = 0, deadline, access, now = Date.now, onPage,
-  section, floor = 0 }, ascending) {
+  section, floor = 0, reservePage }, ascending) {
   if (!Number.isInteger(pages) || pages < 1) throw new RangeError('Der Archivimport benötigt mindestens eine Seite.');
   if (!Number.isInteger(floor) || floor < 0 || floor >= 0xffffffff || (ascending && floor)) {
     throw new RangeError('Die Untergrenze des absteigenden Archivimports ist ungültig.');
@@ -632,16 +664,22 @@ async function crawlImageArchive(db, { pages, request = fetch, decode, delay = 0
           break;
         }
         let page;
+        let release;
         try {
+          release = await reservePage?.(signal);
           page = ascending
             ? await listAscendingImagePage(db, cursor, options)
             : await listImagePage(db, { ...options, cursor, newest: state.newest });
         } catch (error) {
+          release?.();
           planningFailure = error;
           stopped = true;
           break;
         }
-        if (stopped) break;
+        if (stopped) {
+          release?.();
+          break;
+        }
         const opposite = readOpposite();
         const cutoff = section ? section.through + 1 : opposite.oldest ?? Infinity;
         const items = ascending ? page.items.filter(item => item.id < cutoff) : page.items;
@@ -650,7 +688,7 @@ async function crawlImageArchive(db, { pages, request = fetch, decode, delay = 0
           : Boolean(page.atEnd || (floor && page.oldest <= floor + 1) ||
             (page.oldest && opposite.newest >= page.oldest) || (state.newest && opposite.historyDone));
         planned++;
-        const processing = prepareImagePage(db, items, { ...options, floor: ascending ? 0 : Math.max(floor, opposite.newest ?? 0) }).then(
+        const processing = prepareImagePage(db, items, { ...options, floor: ascending ? 0 : Math.max(floor, opposite.newest ?? 0) }).finally(release).then(
           result => ({ result }),
           failure => {
             stopped = true;
@@ -955,23 +993,22 @@ export async function drainVideoQueue(db, { onResult = () => {}, waitForWork, sh
   if (failed) throw failed.reason;
 }
 
-function planArchiveSections(db) {
+function planArchiveSections(db, target) {
   const saved = checkpoint(db, 'archive_sections');
-  if (saved.sections) return saved;
-  const descending = checkpoint(db, 'scan');
-  const ascending = checkpoint(db, 'scan_from_oldest');
-  const lower = ascending.newest ?? 0;
-  const unscanned = descending.oldest - 1 - lower;
-  if (descending.historyDone || ascending.historyDone || !(unscanned >= archiveSectionCount * 100)) return { sections: [] };
-
-  const splits = Array.from({ length: archiveSectionCount - 1 }, (_, index) =>
-    lower + Math.floor(unscanned * (index + 1) / archiveSectionCount));
-  const sections = splits.slice(0, -1).map((after, index) => ({
-    name: `scan_section_${index + 1}`, after, through: splits[index + 1],
-  }));
-  const plan = { oldestThrough: splits[0], newestFloor: splits.at(-1), sections };
-  saveCheckpoint(db, 'archive_sections', plan);
-  return plan;
+  const sectionStates = Object.fromEntries((saved.sections ?? []).map(section => [section.name, checkpoint(db, section.name)]));
+  const update = expandArchiveSectionPlan({ plan: saved, sectionStates, target,
+    descending: checkpoint(db, 'scan'), ascending: checkpoint(db, 'scan_from_oldest') });
+  if (!update) return saved.sections ? saved : { sections: [] };
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const [name, state] of Object.entries(update.checkpoints)) saveCheckpoint(db, name, state);
+    saveCheckpoint(db, 'archive_sections', update.plan);
+    db.exec('COMMIT');
+    return update.plan;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 function archiveCoverage(db, descending) {
@@ -1000,8 +1037,8 @@ function archiveCoverage(db, descending) {
 function manifestFor(db, packs) {
   const count = packs.reduce((total, pack) => total + pack.count, 0);
   const state = checkpoint(db, 'scan');
-  const { sections = [] } = checkpoint(db, 'archive_sections');
-  const otherSections = ['scan_from_oldest', ...sections.map(section => section.name)].map(name => checkpoint(db, name));
+  const { sections = [], priorSections = [] } = checkpoint(db, 'archive_sections');
+  const otherSections = ['scan_from_oldest', ...priorSections, ...sections.map(section => section.name)].map(name => checkpoint(db, name));
   const dates = db.prepare('SELECT MIN(NULLIF(created,0)) AS oldest, MAX(NULLIF(created,0)) AS newest FROM features').get();
   const isoDate = value => value ? new Date(value * 1000).toISOString() : null;
   return { format, count, packs, checkedAt: [state, ...otherSections].map(section => section.checkedAt).filter(Boolean).sort().at(-1) ?? null,
@@ -1341,7 +1378,7 @@ export function verifyCatalog(file, { personal = false, shared = false } = {}) {
   } finally { db.close(); }
 }
 
-async function importArchiveImages(db, { access, decode, deadline, pages, report, videoJobs, floor = 0 }) {
+async function importArchiveImages(db, { access, decode, deadline, pages, report, videoJobs, floor = 0, reservePage }) {
   const options = { access, decode, deadline, delay: 0 };
   if (checkpoint(db, 'scan').newest) {
     const refreshDeadline = AbortSignal.any([deadline, AbortSignal.timeout(450000)]);
@@ -1359,14 +1396,14 @@ async function importArchiveImages(db, { access, decode, deadline, pages, report
       report('Aktuelle Beiträge werden im nächsten Lauf weiter ergänzt.');
     }
   }
-  if (pages) await scanArchivePages(db, { ...options, pages, floor, onPage(result, page) {
+  if (pages) await scanArchivePages(db, { ...options, pages, floor, reservePage, onPage(result, page) {
     if (result.queuedVideos) videoJobs.dispatchEvent(new Event('queued'));
     report(`Neu → alt, Seite ${page}: ${result.added} Bilder neu, ${result.skipped} übersprungen, bis #${result.oldest ?? '?'}.`);
   } });
 }
 
 export async function runArchiveImport(db, {
-  session, decode, pages, seconds, videoPages = 100, request = fetch, report = console.log,
+  session, decode, pages, seconds, videoPages = 100, archiveWorkers = archiveSectionCount, request = fetch, report = console.log,
 }) {
   const deadline = AbortSignal.timeout(seconds * 1000);
   const logPause = resumeAt => report(`pr0gramm-Import pausiert bis ${new Date(resumeAt).toISOString()}.`);
@@ -1385,10 +1422,10 @@ export async function runArchiveImport(db, {
     throw error;
   }
 
-  const plan = pages ? planArchiveSections(db) : { sections: [] };
+  const plan = pages ? planArchiveSections(db, archiveWorkers) : { sections: [] };
   report(`${2 + plan.sections.length} Archivcrawler für ältere, mittlere und neuere Beiträge. Vier Videocrawler indexieren parallel.`);
   const videoJobs = new EventTarget();
-  const options = { access, decode, deadline, pages, report, videoJobs };
+  const options = { access, decode, deadline, pages, report, videoJobs, reservePage: archivePageSlots(16) };
   const oldestSection = plan.oldestThrough ? { name: 'scan_from_oldest', after: 0, through: plan.oldestThrough } : undefined;
   const ascending = [{ label: 'Alt → neu', section: oldestSection }, ...plan.sections.map((section, index) => ({
     label: `Abschnitt ${index + 2} (#${section.after + 1}–#${section.through})`, section,
