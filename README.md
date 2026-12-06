@@ -16,7 +16,9 @@ GitHub Actions plant den Import alle 15 Minuten. Jeder Lauf setzt am letzten ges
 
 Du kannst Pages auch manuell konfigurieren. Verwende ein öffentliches Repository mit `main` als Standardbranch, richte `BILDSPUR_PR0_SESSION` als Repository-Secret für GitHub Actions ein, wähle unter **Settings → Pages → Build and deployment** die Quelle **GitHub Actions** und starte den Workflow im Tab **Actions**. Ohne gemeinsamen Index und ohne eingerichteten Importzugang stellt der Workflow den SFW-Bestand bereit.
 
-Ein GitHub-Runner übernimmt den pr0gramm-Abruf und sichert den Checkpoint. Danach exportieren und komprimieren zwei weitere Runner den Bild- und Videoindex parallel aus demselben geprüften Datenstand. Der abschließende Build lädt beide Pakete aus demselben Workflow-Lauf und veröffentlicht sie zusammen. Das pr0gramm-Secret wird nur beim Abruf verwendet.
+Ein GitHub-Runner übernimmt den pr0gramm-Abruf und sichert den Checkpoint. Der Build exportiert und komprimiert Bild- und Videodaten direkt aus diesem geprüften Stand. Er veröffentlicht die Pakete auf den Datenbranches, bevor er die Website mit den Paketverzeichnissen als einziges Actions-Artefakt an Pages übergibt. Das pr0gramm-Secret wird nur beim Abruf verwendet.
+
+Ein normaler Archivlauf kann bis zu einer Stunde importieren. Solange der geprüfte Checkpoint beim Archivimport vorankommt, reiht der Workflow nach dem Veröffentlichungsversuch den nächsten Lauf ein. Der 15-Minuten-Zeitplan dient als Rückfall und aktualisiert nach dem historischen Import neuere Posts.
 
 Bild- und Videofunde kommen aus denselben Archivseiten. Nach der Prüfung einer Seite können die Videoworker schon mit den gefundenen Clips beginnen, während die Bilder noch laden. Falls ein älterer Checkpoint bei der Bildsuche Videos übersprungen hat, erfasst ein separater Videolauf diese Lücken.
 

@@ -12,13 +12,17 @@ on:
         type: number
         default: 100
       video_seconds:
-        description: Zeitbudget für den parallelen Archivimport in Sekunden (1-2200)
+        description: Zeitbudget für den parallelen Archivimport in Sekunden (1-3600)
         type: number
-        default: 2200
+        default: 3600
       probe_rate:
         description: Importtempo nach einer etwaigen Pause bei 2 und 3 Anfragen pro Sekunde messen
         type: boolean
         default: false
+      continue_archive:
+        description: Archiv nach messbarem Fortschritt automatisch weiter importieren
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -32,13 +36,14 @@ jobs:
     name: Pr0-Archiv importieren
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 120 || 70 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 150 || 85 }}
     permissions:
       contents: write
     outputs:
       mode: ${{ steps.catalog.outputs.mode }}
       ready: ${{ steps.verify.outputs.ready }}
       digest: ${{ steps.checkpoint.outputs.digest }}
+      continue_archive: ${{ steps.progress.outputs.continue_archive }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -70,6 +75,13 @@ jobs:
             sudo apt-get -q update
             sudo apt-get -yq install --no-install-recommends ffmpeg
           fi
+      - name: Stand des Archivimports vor dem Abruf erfassen
+        if: >-
+          steps.catalog.outputs.mode == 'shared' &&
+          (github.event_name == 'schedule' ||
+          (github.event_name == 'workflow_dispatch' && inputs.continue_archive &&
+          !inputs.probe_rate && inputs.history_pages > 0))
+        run: node tools/archive-progress.mjs snapshot data/bildspur-shared.sqlite > "$RUNNER_TEMP/archive-progress.json"
       - name: pr0gramm-Bilder und -Videos indizieren
         env:
           HISTORY_PAGES: ${{ inputs.history_pages }}
@@ -106,69 +118,21 @@ jobs:
           digest=$(<"data/.release-checkpoint-$CATALOG_MODE/digest")
           [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
           printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
-
-  index:
-    name: ${{ matrix.title }}
-    needs: catalog
-    if: needs.catalog.outputs.ready == 'yes'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - medium: images
-            directory: index-data
-            title: Bildindex exportieren und packen
-          - medium: videos
-            directory: video-index-data
-            title: Videoindex exportieren und packen
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          package-manager-cache: false
-      - name: Gesicherten Indexstand wiederherstellen und exportieren
-        if: matrix.medium == 'images' || needs.catalog.outputs.mode == 'shared'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CATALOG_MODE: ${{ needs.catalog.outputs.mode }}
-          CATALOG_DIGEST: ${{ needs.catalog.outputs.digest }}
-          MEDIUM: ${{ matrix.medium }}
+      - name: Prüfen, ob ein weiterer Archivlauf nötig ist
+        id: progress
+        if: steps.verify.outputs.ready == 'yes'
         run: |
           set -euo pipefail
-          bash .github/scripts/catalog-state.sh restore "$CATALOG_MODE"
-          digest=$(<"data/.release-checkpoint-$CATALOG_MODE/digest")
-          if [[ ! "$CATALOG_DIGEST" =~ ^[0-9a-f]{64}$ || "$digest" != "$CATALOG_DIGEST" ]]; then
-            echo 'Der wiederhergestellte Indexstand stimmt nicht mit dem Import überein.' >&2
-            exit 1
+          before="$RUNNER_TEMP/archive-progress.json"
+          if [[ -f "$before" ]]; then
+            next=$(node tools/archive-progress.mjs compare data/bildspur-shared.sqlite "$before")
+            [[ "$next" == yes || "$next" == no ]]
+            printf 'continue_archive=%s\n' "$next" >> "$GITHUB_OUTPUT"
           fi
-          args=(--medium "$MEDIUM")
-          if [[ "$CATALOG_MODE" == shared ]]; then args+=(--shared); fi
-          node tools/catalog.mjs export "${args[@]}"
-      - name: Pakete des Index komprimieren
-        env:
-          MEDIUM: ${{ matrix.medium }}
-        run: node tools/build.mjs --packs-only "$MEDIUM"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: bildspur-${{ matrix.medium }}
-          path: dist/${{ matrix.directory }}
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
-          overwrite: true
 
   build:
-    name: Suchseite zusammenbauen
-    needs: [catalog, index]
-    if: >-
-      ${{ !cancelled() && needs.catalog.result == 'success' &&
-      ((needs.catalog.outputs.ready == 'yes' && needs.index.result == 'success') ||
-      (needs.catalog.outputs.ready == 'no' && needs.index.result == 'skipped')) }}
+    name: Suchindex und Website veröffentlichen
+    needs: catalog
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -184,18 +148,25 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - uses: actions/download-artifact@v4
+      - name: Bilder und Videos aus dem geprüften Checkpoint exportieren
         if: needs.catalog.outputs.ready == 'yes'
-        with:
-          name: bildspur-images
-          path: site/index-data
-      - uses: actions/download-artifact@v4
-        if: needs.catalog.outputs.ready == 'yes'
-        with:
-          name: bildspur-videos
-          path: site/video-index-data
-      - name: Website und Indexverzeichnisse vorbereiten
-        run: node tools/build.mjs --distributed --prepared
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CATALOG_MODE: ${{ needs.catalog.outputs.mode }}
+          CATALOG_DIGEST: ${{ needs.catalog.outputs.digest }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/catalog-state.sh restore "$CATALOG_MODE"
+          digest=$(<"data/.release-checkpoint-$CATALOG_MODE/digest")
+          if [[ ! "$CATALOG_DIGEST" =~ ^[0-9a-f]{64}$ || "$digest" != "$CATALOG_DIGEST" ]]; then
+            echo 'Der wiederhergestellte Indexstand stimmt nicht mit dem Import überein.' >&2
+            exit 1
+          fi
+          args=()
+          if [[ "$CATALOG_MODE" == shared ]]; then args+=(--shared); fi
+          node tools/catalog.mjs export "${args[@]}"
+      - name: Website vorbereiten und Indexpakete komprimieren
+        run: node tools/build.mjs --distributed
       - name: Indexpakete verteilen und prüfen
         env:
           GH_TOKEN: ${{ github.token }}
@@ -204,6 +175,7 @@ jobs:
       - uses: actions/upload-pages-artifact@v4
         with:
           path: dist
+          retention-days: 1
   deploy:
     runs-on: ubuntu-latest
     needs: build
@@ -216,3 +188,19 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+
+  continue-archive:
+    name: Nächsten Archivlauf einreihen
+    needs: [catalog, deploy]
+    if: >-
+      !cancelled() && needs.catalog.result == 'success' &&
+      needs.catalog.outputs.continue_archive == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Import am gesicherten Stand fortsetzen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main

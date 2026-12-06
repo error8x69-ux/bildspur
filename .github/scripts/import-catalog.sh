@@ -23,13 +23,13 @@ if [[ "$mode" == shared ]]; then
 fi
 
 pages=${HISTORY_PAGES:-}
-video_seconds=${VIDEO_SECONDS:-2200}
+video_seconds=${VIDEO_SECONDS:-3600}
 if [[ -n "$pages" && ! "$pages" =~ ^(0|[1-9][0-9]?|100)$ ]]; then
   echo 'history_pages muss eine ganze Zahl zwischen 0 und 100 sein.' >&2
   exit 1
 fi
-if [[ ! "$video_seconds" =~ ^[1-9][0-9]{0,3}$ ]] || (( video_seconds > 2200 )); then
-  echo 'video_seconds muss eine ganze Zahl zwischen 1 und 2200 sein.' >&2
+if [[ ! "$video_seconds" =~ ^[1-9][0-9]{0,3}$ ]] || (( video_seconds > 3600 )); then
+  echo 'video_seconds muss eine ganze Zahl zwischen 1 und 3600 sein.' >&2
   exit 1
 fi
 
