@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="description" content="Bildspur findet ähnliche pr0gramm-Bilder und Szenen aus Videos direkt im Browser.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; connect-src 'self' https:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Bildspur · Repost-Suche</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.mjs"></script>
+</head>
+<body>
+  <header class="shell masthead">
+    <a class="brand" href="./" aria-label="Bildspur Startseite">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 11V3h8m10 0h8v8m0 10v8h-8m-10 0H3v-8M7 19l6-6 4 4 4-5 4 5"/></svg>
+      Bildspur
+    </a>
+    <div id="index-status" class="index-status" role="status"><i></i><span>Index wird geprüft</span></div>
+  </header>
+  <main class="shell">
+    <section class="intro" aria-labelledby="title">
+      <h1 id="title">Schon mal<br class="wide-break"> <em>gesehen?</em></h1>
+      <p>Finde ähnliche Bilder und Videos auf pr0gramm.<br>Deine Suchdatei bleibt im Browser.</p>
+    </section>
+    <div class="workspace">
+      <section class="panel search-panel" aria-labelledby="search-title">
+        <h2 id="search-title">Bild oder Video suchen</h2>
+        <form id="search-form">
+          <label id="drop" class="drop">
+            <input id="file" type="file" accept="image/jpeg,image/png,image/webp,image/avif,image/bmp,image/gif,video/mp4,video/webm,video/quicktime,.m4v">
+            <span class="drop-empty" id="drop-empty">
+              <svg viewBox="0 0 40 40" aria-hidden="true"><rect x="5" y="6" width="30" height="28" rx="3"/><path d="m6 28 9-9 6 6 5-6 8 9"/><circle cx="25" cy="14" r="2.4"/></svg>
+              <strong>Bild oder Video ablegen oder auswählen</strong>
+              <small>Einfügen mit Strg+V geht auch</small>
+            </span>
+            <span id="preview" class="preview" hidden><img id="preview-image" alt=""><video id="preview-video" preload="metadata" muted playsinline aria-hidden="true" hidden></video><span><strong id="file-name"></strong><small id="change-file">Bild wechseln</small></span></span>
+          </label>
+          <label class="field" for="image-url">Oder per Link</label>
+          <input id="image-url" type="url" placeholder="https://…" autocomplete="off" spellcheck="false" aria-describedby="input-feedback">
+          <p id="input-feedback" class="feedback" role="status" hidden></p>
+          <div class="options">
+            <label>Suchbereich<select id="scope" aria-describedby="scope-note"><option value="public">Öffentlicher pr0gramm-Index</option><option value="private">Persönlicher pr0gramm-Index</option><option value="demo">Beispielbilder</option><option value="local">Eigene Vergleichsbilder</option></select></label>
+          </div>
+          <p id="scope-note" class="scope-note" hidden></p>
+          <div id="personal-controls" class="personal-controls" hidden>
+            <div class="actions">
+              <label class="local-button"><input id="personal-file" type="file" accept=".bildspur"><span>Indexdatei öffnen</span></label>
+              <button id="personal-clear" class="local-button" type="button" hidden>Index schließen</button>
+            </div>
+            <p id="personal-status" class="personal-status" role="status">Die .bildspur-Datei wird lokal im Browser gelesen.</p>
+          </div>
+          <fieldset id="search-categories" class="categories" aria-describedby="category-note" hidden>
+            <legend>Kategorien</legend>
+            <div id="category-options" class="category-options"></div>
+            <p id="category-note">Bei mehreren Kategorien pro Post müssen alle zugehörigen Filter ausgewählt sein.</p>
+          </fieldset>
+          <div class="actions">
+            <button class="primary" id="search" type="submit">Ähnliche Treffer finden <span aria-hidden="true">↗</span></button>
+            <button id="cancel" type="button" hidden>Abbrechen</button>
+          </div>
+        </form>
+      </section>
+      <aside class="side" aria-label="Weitere Suchmöglichkeiten">
+        <section class="panel example-panel">
+          <h2>Ausprobieren</h2>
+          <p>Teste die Suche mit einem Beispielmotiv. Ein verändertes Bild ist im Beispielbestand enthalten.</p>
+          <div class="example-images">
+            <button type="button" data-example="ridge" aria-label="Beispiel Bergmotiv suchen"><img src="./examples/ridge.svg" alt="Bergmotiv"></button>
+            <button type="button" data-example="city" aria-label="Beispiel Stadtmotiv suchen"><img src="./examples/city.svg" alt="Stadtmotiv"></button>
+          </div>
+        </section>
+        <section class="panel local-panel">
+          <h2>Eigene Bilder vergleichen</h2>
+          <p>Wähle bis zu 100 Referenzbilder von deinem Gerät.</p>
+          <label class="local-button"><input id="references" type="file" accept="image/*" multiple><span>Vergleichsbilder wählen</span></label>
+          <p id="local-status" role="status" hidden></p>
+        </section>
+      </aside>
+    </div>
+    <section class="panel results" id="results" aria-labelledby="results-title" hidden>
+      <div class="result-head"><h2 id="results-title">Treffer</h2><p id="result-status" role="status"></p></div>
+      <progress id="progress" aria-label="Fortschritt der Suche" hidden></progress>
+      <div id="result-items" class="result-items"></div>
+    </section>
+  </main>
+  <footer class="shell footer">Bildspur · Unabhängige Bildersuche für pr0gramm</footer>
+</body>
+</html>

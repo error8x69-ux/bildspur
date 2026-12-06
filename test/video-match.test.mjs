@@ -1,0 +1,108 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { encodeVideoPack, sampleMs } from '../site/video-format.mjs';
+import { prepareVideoQuery, rankVideoContainment } from '../site/video-match.mjs';
+
+function timeline(count, seed) {
+  const hashes = new Uint32Array(count * 2);
+  for (let i = 0; i < hashes.length; i++) {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    hashes[i] = seed;
+  }
+  return hashes;
+}
+
+function video(id, hashes) {
+  return { id, hashes, durationMs: hashes.length / 2 * sampleMs };
+}
+
+function pack(...videos) {
+  const bytes = encodeVideoPack(videos);
+  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+function embedded(hashes, offset, total, seed) {
+  const full = timeline(total, seed);
+  full.set(hashes, offset * 2);
+  return full;
+}
+
+test('finds an ordered, recompressed clip thirty seconds into a longer video', () => {
+  const segment = timeline(16, 29);
+  const query = Uint32Array.from(segment, (word, index) => word ^ (index % 2 ? 0x04040400 : 0x11));
+  // One sample lands on the preceding frame after re-encoding.
+  query.set(query.subarray(8, 10), 10);
+  // Blank frames are uninformative but still occupy their positions in time.
+  query.fill(0, 18, 20);
+  const indexed = pack(video(41, embedded(segment, 60, 110, 321)), video(42, timeline(120, 55)));
+  const pattern = prepareVideoQuery(video(0, query));
+  const result = rankVideoContainment(indexed, pattern, [], { flags: 4 });
+  assert.deepEqual(result.map(hit => [hit.id, hit.startMs, hit.flags]), [[41, 30000, 4]]);
+  assert.ok(result[0].matchedFrames >= 14);
+  assert.ok(result[0].averageDistance <= 5);
+  assert.equal(result[0].confidence, 'high');
+});
+
+test('recognizes a short two-second clip with enough distinctive frames', () => {
+  const query = video(0, timeline(4, 51));
+  const matching = video(71, embedded(query.hashes, 10, 28, 524));
+  const result = rankVideoContainment(pack(matching), query, []);
+  assert.deepEqual(result.map(hit => [hit.id, hit.startMs, hit.matchedFrames]), [[71, 5000, 4]]);
+});
+
+test('estimates modest playback changes near the end of a much longer video', () => {
+  const hashes = timeline(4000, 23);
+  const offset = 3740;
+  const index = pack(video(51, timeline(4000, 29)), video(52, hashes), video(53, timeline(4000, 101)));
+  for (const rate of [.88, .94, 1, 1.06, 1.14]) {
+    const query = new Uint32Array(2 * 96);
+    for (let frame = 0; frame < query.length / 2; frame++) {
+      const source = Math.round(offset + rate * frame) * 2;
+      query[frame * 2] = hashes[source] ^ 0x11100011;
+      query[frame * 2 + 1] = hashes[source + 1] ^ 0x10010010;
+    }
+    const results = rankVideoContainment(index, video(0, query), []);
+    assert.deepEqual(results.map(hit => hit.id), [52], `playback rate ${rate}`);
+    assert.ok(Math.abs(results[0].startMs - offset * sampleMs) <= sampleMs);
+    assert.ok(results[0].matchedFrames >= 84);
+  }
+});
+
+test('rejects black or repeated frames, scattered snippets, and reversed material', () => {
+  const clip = timeline(12, 424242);
+  const reversed = new Uint32Array(clip.length);
+  const sparse = timeline(60, 124);
+  for (let index = 0; index < clip.length / 2; index++) {
+    const pair = clip.subarray(index * 2, index * 2 + 2);
+    reversed.set(pair, clip.length - (index + 1) * 2);
+    sparse.set(pair, (1 + index * 4) * 2);
+  }
+  const still = new Uint32Array(100);
+  for (let offset = 0; offset < still.length; offset += 2) still.set(clip.subarray(0, 2), offset);
+  const index = pack(video(11, new Uint32Array(100)), video(12, still), video(13, sparse),
+    video(14, embedded(reversed, 5, 28, 154)), video(15, timeline(80, 313)));
+  assert.deepEqual(rankVideoContainment(index, video(0, clip), []), []);
+  assert.equal(prepareVideoQuery(video(0, still)), undefined);
+  assert.equal(prepareVideoQuery(video(0, new Uint32Array(22))), undefined);
+});
+
+test('rejects two ordered excerpts separated by an unrelated section', () => {
+  const query = timeline(60, 10112);
+  const target = timeline(190, 991);
+  target.set(query.subarray(0, 60), 10 * 2);
+  target.set(query.subarray(60), 104 * 2);
+  assert.deepEqual(rankVideoContainment(pack(video(91, target)), video(0, query), []), []);
+});
+
+test('limits results across index packs, deduplicates posts, and honors excluded IDs', () => {
+  const query = video(0, timeline(10, 84));
+  const noisy = Uint32Array.from(query.hashes, word => word ^ 3);
+  const results = [];
+  const options = { limit: 1, excluded: 60 };
+  rankVideoContainment(pack(video(60, embedded(query.hashes, 2, 22, 813)), video(61, embedded(noisy, 5, 22, 813))), query, results, options);
+  assert.deepEqual(results.map(hit => [hit.id, hit.averageDistance]), [[61, 4]]);
+  rankVideoContainment(pack(video(61, embedded(query.hashes, 8, 22, 813)), video(62, embedded(noisy, 1, 23, 813))), query, results, options);
+  assert.deepEqual(results.map(hit => [hit.id, hit.startMs, hit.averageDistance]), [[61, 4000, 0]]);
+});

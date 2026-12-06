@@ -1,0 +1,312 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { iterateVideoPack, sampleMs, videoFormat } from '../site/video-format.mjs';
+import { createPersonalAccess, discoverVideoPage, drainVideoJob, exportSharedCatalog, exportSharedVideoCatalog, openCatalog, scanPage, verifyCatalog } from '../tools/catalog.mjs';
+import { RetryableVideoError } from '../tools/video-import.mjs';
+
+const decodeImage = async () => ({ data: new Uint8Array(64), info: { width: 4, height: 4 } });
+function post(id, flags, extension, ageInMonths = 0) {
+  const now = new Date();
+  const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - ageInMonths, 1));
+  return { id, flags, image: `${date.toISOString().slice(0, 10).replaceAll('-', '/')}/source-${id}.${extension}`, created: id };
+}
+const frames = Uint32Array.of(3, 5, 0, 0, 7, 9, 11, 13);
+const sample = { durationMs: 2000, hashes: frames };
+
+test('shared collection keeps image and video rows separate and exports category video packs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bildspur-video-catalog-'));
+  const db = openCatalog(':memory:', { shared: true });
+  const acceptedExtensions = [];
+  try {
+    const list = [post(200, 1, 'jpg'), post(199, 2, 'WEBM'), post(198, 16, 'mp4'), post(197, 8, 'mp4')];
+    const access = {
+      async feed(url) {
+        assert.equal(url.searchParams.get('flags'), '31');
+        return Response.json({ items: list, atEnd: true });
+      },
+      async image(url, flags, _deadline, accept) {
+        const id = Number(url.pathname.match(/source-(\d+)\./)[1]);
+        assert.equal(url.origin, id === 200 ? 'https://img.pr0.app' : 'https://vid-hot.pr0.app');
+        assert.equal(flags, list.find(post => post.id === id).flags);
+        assert.equal(accept, id === 200 ? 'image/*' : 'video/*');
+        return new Response(Uint8Array.of(id));
+      },
+    };
+    const videoDecode = async (reply, extension) => {
+      acceptedExtensions.push(extension);
+      return new Uint8Array(await reply.arrayBuffer())[0] === 197 ? null : sample;
+    };
+    const result = await scanPage(db, { decode: decodeImage, access, delay: 0 });
+    assert.deepEqual(result, { done: true, added: 1, queuedVideos: 3, skipped: 0, oldest: 197 });
+    assert.deepEqual(acceptedExtensions, []);
+    assert.deepEqual(await discoverVideoPage(db, { access, delay: 0 }), { done: true, queued: 0 });
+    assert.deepEqual(await drainVideoJob(db, { access, delay: 0, videoDecode }), { id: 199, indexed: true });
+    assert.deepEqual(await drainVideoJob(db, { access, delay: 0, videoDecode }), { id: 198, indexed: true });
+    assert.deepEqual(await drainVideoJob(db, { access, delay: 0, videoDecode }), { id: 197, unavailable: true, retry: false, reason: 'decode' });
+    assert.deepEqual(await drainVideoJob(db, { access, delay: 0, videoDecode }), { idle: true });
+    assert.deepEqual(acceptedExtensions, ['webm', 'mp4', 'mp4']);
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM features').get().count, 1);
+    assert.deepEqual(db.prepare('PRAGMA table_info(videos)').all().map(row => row.name), ['id', 'duration_ms', 'flags', 'hashes']);
+
+    const index = exportSharedVideoCatalog(db, dir);
+    assert.equal(index.format, videoFormat);
+    assert.equal(index.sampleMs, sampleMs);
+    assert.equal(index.audience, 'shared');
+    assert.equal(index.count, 2);
+    assert.deepEqual(index.packs.map(pack => [pack.flags, pack.minId, pack.maxId]), [[2, 199, 199], [16, 198, 198]]);
+    assert.deepEqual(index.coverage, { newestId: 200, oldestId: 197, historyComplete: true, refreshPending: false,
+      backfillPending: false, discoveredVideos: 3, indexedVideos: 2, pendingVideos: 0, retryVideos: 0, unavailableVideos: 1 });
+    for (const pack of index.packs) {
+      const buffer = readFileSync(join(dir, pack.file));
+      assert.equal(buffer.length, pack.bytes);
+      assert.equal(pack.file, `v-${createHash('sha256').update(buffer).digest('hex').slice(0, 20)}.bin`);
+      const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+      assert.deepEqual([...iterateVideoPack(view)], [{ id: pack.maxId, durationMs: sample.durationMs, hashes: frames }]);
+    }
+  } finally {
+    db.close();
+    assert.ok(dir.startsWith(join(tmpdir(), 'bildspur-video-catalog-')));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('video rate limiting preserves image progress and resumes the shared queue after Retry-After', async () => {
+  const db = openCatalog(':memory:', { shared: true });
+  try {
+    const called = [];
+    const items = [post(201, 1, 'jpg'), post(200, 1, 'mp4'), post(199, 4, 'webm')];
+    let clock = Date.now();
+    let rateLimited = true;
+    const access = {
+      async feed(url) {
+        assert.equal(url.searchParams.get('flags'), '31');
+        const id = Number(url.searchParams.get('id'));
+        return Response.json({ items: id ? items.filter(item => item.id === id) : items, atEnd: true });
+      },
+      async image(url) {
+        called.push(url.host);
+        if (rateLimited && url.pathname.endsWith('source-200.mp4')) return new Response(null, { status: 429, headers: { 'Retry-After': '37' } });
+        return new Response(Uint8Array.of(1));
+      },
+    };
+    await scanPage(db, { decode: decodeImage, access, delay: 0 });
+    assert.deepEqual(called, ['img.pr0.app']);
+    const options = { access, delay: 0, videoDecode: async () => sample, now: () => clock };
+    const resumeAt = clock + 37_000;
+    assert.deepEqual(await drainVideoJob(db, options), { id: 200, paused: true, resumeAt, unavailable: false, retry: true, reason: 'rate-limit' });
+    assert.deepEqual(await discoverVideoPage(db, options), { paused: true, resumeAt });
+    assert.deepEqual(await drainVideoJob(db, options), { paused: true, resumeAt });
+    assert.deepEqual(called, ['img.pr0.app', 'vid-hot.pr0.app']);
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM features').get().count, 1);
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM video_jobs').get().count, 2);
+    clock = resumeAt;
+    rateLimited = false;
+    assert.deepEqual(await drainVideoJob(db, options), { id: 200, indexed: true });
+    assert.deepEqual(await drainVideoJob(db, options), { id: 199, indexed: true });
+    assert.deepEqual(await drainVideoJob(db, options), { idle: true });
+  } finally { db.close(); }
+});
+
+test('dated videos try colder delivery tiers only after a missing response, with a video-scoped credential', async () => {
+  const db = openCatalog(':memory:', { shared: true });
+  const called = [];
+  const access = createPersonalAccess('test-session', async (url, options) => {
+    assert.equal(options.redirect, 'error');
+    if (url.hostname === 'pr0.app') {
+      assert.equal(options.headers.Cookie, 'me=test-session');
+      if (url.pathname === '/api/user/ageVerified') return Response.json({ verified: true });
+      if (url.pathname === '/api/user/getExcludedFlags') return Response.json({ excludedFlags: [] });
+      if (url.pathname === '/api/user/avToken') {
+        return Response.json({ token: 'test-video-token', validUntil: Math.floor(Date.now() / 1000) + 600 });
+      }
+      return Response.json({ items: [post(190, 2, 'webm', 18)], atEnd: true });
+    }
+    called.push(url.hostname);
+    assert.equal(options.headers.Accept, 'video/*');
+    assert.equal(options.headers.Cookie, 'av=test-video-token');
+    assert.equal(url.search, '');
+    if (url.hostname === 'vid-cool.pr0.app') return new Response(null, { status: 404 });
+    if (url.hostname === 'vid-cold.pr0.app') return new Response(null, { status: 410 });
+    return new Response(Uint8Array.of(1));
+  });
+  try {
+    await access.verify();
+    await assert.rejects(access.image(new URL('https://vid-unknown.pr0.app/malformed.webm'), 2, undefined, 'video/*'), /Herkunft/);
+    assert.equal((await discoverVideoPage(db, { access, delay: 0 })).queued, 1);
+    assert.equal((await drainVideoJob(db, { videoDecode: async () => sample, access, delay: 0 })).indexed, true);
+    assert.deepEqual(called, ['vid-cool.pr0.app', 'vid-cold.pr0.app', 'vid-freeze.pr0.app']);
+  } finally { db.close(); }
+});
+
+test('the v3 upgrade preserves existing fingerprints and independently finds older videos', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bildspur-video-catalog-'));
+  const path = join(dir, 'old.sqlite');
+  let db = new DatabaseSync(path);
+  try {
+    db.exec(`PRAGMA user_version = 3;
+      CREATE TABLE state(name TEXT PRIMARY KEY, value TEXT);
+      CREATE TABLE features(id INTEGER PRIMARY KEY,created INTEGER,a INTEGER,b INTEGER,c INTEGER,d INTEGER,flags INTEGER);
+      CREATE TABLE videos(id INTEGER PRIMARY KEY, duration_ms INTEGER CHECK(duration_ms > 1000 AND duration_ms <= 600000),
+        flags INTEGER, hashes BLOB CHECK(length(hashes) BETWEEN 24 AND 9600));
+      CREATE INDEX videos_flags_id ON videos(flags, id DESC);
+      INSERT INTO features VALUES(99,1,2,3,4,5,1);
+      INSERT INTO videos VALUES(97,2000,16,zeroblob(32));`);
+    db.prepare('INSERT INTO state VALUES (?,?)').run('scan', JSON.stringify({ newest: 100, oldest: 96, historyDone: true, skippedVideos: 2 }));
+    db.close();
+    const original = readFileSync(path);
+    assert.deepEqual(verifyCatalog(path, { shared: true }), { imageCount: 1, videoCount: 1 });
+    assert.deepEqual(readFileSync(path), original);
+    db = openCatalog(path, { shared: true });
+    const source = post(96, 8, 'mp4');
+    const calls = [];
+    const items = [[post(100, 1, 'jpg'), post(97, 16, 'webm')], [source, post(60, 2, 'webm')]];
+    const access = {
+      async feed(url) {
+        const older = url.searchParams.get('older');
+        const id = Number(url.searchParams.get('id'));
+        calls.push(id ? `id:${id}` : `older:${older}`);
+        return Response.json({ items: id ? [source] : older ? items[1] : items[0], atEnd: Boolean(older) });
+      },
+      async image() { return new Response(Uint8Array.of(1), { headers: { 'Content-Length': String(128 * 1024 ** 2) } }); },
+    };
+    assert.deepEqual(await discoverVideoPage(db, { access, delay: 0 }), { done: false, queued: 0 });
+    assert.deepEqual(await discoverVideoPage(db, { access, delay: 0 }), { done: true, queued: 2 });
+    assert.equal(db.prepare('SELECT a FROM features WHERE id = 99').get().a, 2);
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM videos WHERE id = 97').get().count, 1);
+    assert.deepEqual(db.prepare('SELECT id FROM video_jobs ORDER BY id').all().map(row => row.id), [60, 96]);
+    const largeSample = { durationMs: 650_000, hashes: new Uint32Array(2_600).fill(7) };
+    assert.deepEqual(await drainVideoJob(db, { access, delay: 0, videoDecode: async () => largeSample }), { id: 96, indexed: true });
+    assert.deepEqual(calls, ['older:null', 'older:97', 'id:96']);
+    assert.equal(db.prepare('SELECT duration_ms FROM videos WHERE id = 96').get().duration_ms, 650_000);
+    const index = exportSharedVideoCatalog(db, dir);
+    assert.equal(index.coverage.oldestId, 60);
+    assert.equal(index.coverage.pendingVideos, 1);
+    assert.equal(index.count, 2);
+    db.close();
+    db = openCatalog(path, { shared: true });
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM videos').get().count, 2);
+  } finally {
+    db.close();
+    assert.ok(dir.startsWith(join(tmpdir(), 'bildspur-video-catalog-')));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('metadata recovery and retries use the exact post and preserve a transiently inaccessible rendition', async () => {
+  const db = openCatalog(':memory:', { shared: true });
+  let clock = Date.now();
+  let fail = true;
+  const listItem = post(90, 1, 'mp4');
+  const item = { ...listItem, flags: 4, variants: [
+    { path: post(91, 4, 'WEBM').image, mimeType: 'video/webm', fileSize: 1 },
+    { path: '//example.net/bad.mp4', mimeType: 'video/mp4', fileSize: 1 },
+  ] };
+  const used = [];
+  const access = {
+    async feed(url) {
+      const id = url.searchParams.get('id');
+      assert.ok(!id || id === '90');
+      return Response.json({ items: id ? [post(89, 8, 'mp4'), item] : [listItem], atEnd: true });
+    },
+    async image(url, flags) {
+      assert.equal(flags, 4);
+      assert.equal(url.host, 'vid-hot.pr0.app');
+      used.push(url.pathname);
+      return new Response(Uint8Array.of(1));
+    },
+  };
+  const options = { access, delay: 0, now: () => clock, videoDecode: async () => {
+    if (fail) throw new RetryableVideoError('interrupted');
+    return sample;
+  } };
+  try {
+    assert.deepEqual(await discoverVideoPage(db, options), { done: true, queued: 1 });
+    assert.deepEqual(await drainVideoJob(db, options), { id: 90, unavailable: false, retry: true, reason: 'processing' });
+    assert.deepEqual(await drainVideoJob(db, options), { idle: true });
+    clock += 2 * 60_000;
+    fail = false;
+    assert.deepEqual(await drainVideoJob(db, options), { id: 90, indexed: true });
+    assert.deepEqual(used, [`/${item.variants[0].path}`, `/${item.image}`, `/${item.variants[0].path}`]);
+    assert.equal(db.prepare('SELECT flags FROM videos WHERE id = 90').get().flags, 4);
+    assert.deepEqual(db.prepare('PRAGMA table_info(video_jobs)').all().map(row => row.name),
+      ['id', 'flags', 'attempts', 'next_attempt_ms', 'failure', 'unavailable']);
+  } finally { db.close(); }
+});
+
+test('independent discovery refreshes the head and continues its archival cursor', async () => {
+  const db = openCatalog(':memory:', { shared: true });
+  const first = [post(110, 1, 'jpg'), post(105, 2, 'mp4')];
+  const second = [post(100, 4, 'webm')];
+  const head = [post(120, 8, 'mp4'), post(119, 1, 'jpg')];
+  const subsequentHead = [post(112, 16, 'mp4'), post(110, 1, 'jpg')];
+  const pages = [[null, first], [null, head], ['105', second], ['119', subsequentHead]];
+  const access = { async feed(url) {
+    const [older, items] = pages.shift();
+    assert.equal(url.searchParams.get('older'), older);
+    return Response.json({ items, atEnd: items === second });
+  } };
+  try {
+    assert.deepEqual(await discoverVideoPage(db, { access, delay: 0 }), { done: false, queued: 1 });
+    assert.deepEqual(await discoverVideoPage(db, { access, delay: 0, refresh: true }), { done: false, queued: 1 });
+    assert.deepEqual(await discoverVideoPage(db, { access, delay: 0 }), { done: true, queued: 1 });
+    assert.deepEqual(await discoverVideoPage(db, { access, delay: 0, refresh: true }), { done: true, queued: 1 });
+    assert.deepEqual(db.prepare('SELECT id FROM video_jobs ORDER BY id').all().map(row => row.id), [100, 105, 112, 120]);
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM features').get().count, 0);
+  } finally { db.close(); }
+});
+
+test('a fresh shared catalog can verify and export with video coverage before any image succeeds', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bildspur-video-catalog-'));
+  const path = join(dir, 'shared.sqlite');
+  const db = openCatalog(path, { shared: true });
+  try {
+    assert.throws(() => verifyCatalog(path, { shared: true }), /keine Posts/);
+    const access = {
+      async feed() { return Response.json({ items: [post(120, 2, 'mp4')], atEnd: true }); },
+      async image() { return new Response(Uint8Array.of(1)); },
+    };
+    await discoverVideoPage(db, { access, delay: 0 });
+    await drainVideoJob(db, { access, delay: 0, videoDecode: async () => sample });
+    assert.deepEqual(verifyCatalog(path, { shared: true }), { imageCount: 0, videoCount: 1 });
+    assert.equal(exportSharedCatalog(db, join(dir, 'images')).count, 0);
+    assert.equal(exportSharedVideoCatalog(db, join(dir, 'videos')).count, 1);
+  } finally {
+    db.close();
+    assert.ok(dir.startsWith(join(tmpdir(), 'bildspur-video-catalog-')));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('canonical video delivery follows only allowlisted redirects preserving the video path', async () => {
+  const file = post(210, 8, 'mp4', 100);
+  const called = [];
+  let forbidden = false;
+  const access = createPersonalAccess('test-session', async (url, options) => {
+    if (url.pathname === '/api/user/ageVerified') return Response.json({ verified: true });
+    if (url.pathname === '/api/user/getExcludedFlags') return Response.json({ excludedFlags: [] });
+    if (url.pathname === '/api/user/avToken') {
+      return Response.json({ token: 'test-video-token', validUntil: Math.floor(Date.now() / 1000) + 600 });
+    }
+    called.push(url.host);
+    assert.equal(options.headers.Cookie, 'av=test-video-token');
+    if (url.host === 'vid.pr0.app') {
+      assert.equal(options.redirect, 'manual');
+      const location = `https://${forbidden ? 'example.net' : 'vid-hot.pr0.app'}/${file.image}`;
+      return new Response(null, { status: 302, headers: { location } });
+    }
+    assert.equal(url.host, 'vid-hot.pr0.app');
+    assert.equal(options.redirect, 'error');
+    return new Response(Uint8Array.of(1));
+  });
+  await access.verify();
+  const url = new URL(file.image, 'https://vid.pr0.app');
+  assert.equal((await access.image(url, file.flags, undefined, 'video/*')).status, 200);
+  forbidden = true;
+  await assert.rejects(access.image(url, file.flags, undefined, 'video/*'), /pr0gramm/);
+  assert.deepEqual(called, ['vid.pr0.app', 'vid-hot.pr0.app', 'vid.pr0.app']);
+});

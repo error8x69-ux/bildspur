@@ -1,0 +1,12 @@
+{
+  "name": "bildspur",
+  "private": true,
+  "version": "0.1.0",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "test": "node --test",
+    "start": "node tools/serve.mjs",
+    "build": "node tools/build.mjs"
+  },
+  "dependencies": { "sharp": "0.35.5" }
+}
