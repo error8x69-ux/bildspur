@@ -142,6 +142,8 @@ jobs:
     permissions:
       contents: write
       pages: read
+    outputs:
+      publish_pages: ${{ steps.site.outputs.publish_pages }}
     steps:
       - uses: actions/configure-pages@v5
         id: pages
@@ -177,15 +179,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BILDSPUR_PAGES_URL: ${{ steps.pages.outputs.base_url }}
         run: node tools/publish-index.mjs
+      - name: Prüfen, ob Pages die neue Oberfläche benötigt
+        id: site
+        env:
+          PUBLISH_PAGES: ${{ github.event_name == 'push' || inputs.publish_pages || false }}
+          PAGES_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          if [[ "$PUBLISH_PAGES" != true ]]; then
+            status=$(curl --silent --show-error --max-time 10 --output /dev/null --write-out '%{http_code}' \
+              "${PAGES_URL%/}/published-index.mjs") || status=
+            if [[ "$status" != 404 ]]; then exit 0; fi
+          fi
+          echo 'publish_pages=yes' >> "$GITHUB_OUTPUT"
       - uses: actions/upload-pages-artifact@v4
-        if: github.event_name == 'push' || inputs.publish_pages
+        if: steps.site.outputs.publish_pages == 'yes'
         with:
           path: dist
           retention-days: 1
   deploy:
     runs-on: ubuntu-latest
     needs: build
-    if: github.event_name == 'push' || inputs.publish_pages
+    if: needs.build.outputs.publish_pages == 'yes'
     permissions:
       pages: write
       id-token: write
