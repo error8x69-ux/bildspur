@@ -1465,6 +1465,7 @@ async function main() {
   let personal = false;
   let shared = false;
   let cookieStdin = false;
+  let medium;
   for (let i = 0; i < args.length; i++) {
     if (action === 'scan' && args[i] === '--refresh') refresh = true;
     else if (imports && args[i] === '--pages') pages = Number(args[++i]);
@@ -1472,10 +1473,14 @@ async function main() {
     else if (args[i] === '--all-categories') personal = true;
     else if (args[i] === '--shared') shared = true;
     else if (imports && args[i] === '--cookie-stdin') cookieStdin = true;
-    else throw new Error(`Unbekanntes Argument: ${args[i]}`);
+    else if (action === 'export' && args[i] === '--medium') {
+      medium = args[++i];
+      if (medium !== 'images' && medium !== 'videos') throw new Error('--medium erwartet images oder videos.');
+    } else throw new Error(`Unbekanntes Argument: ${args[i]}`);
   }
   if (personal && shared) throw new Error('Wähle genau einen Index aus.');
   if ((action === 'videos' || archive) && !shared) throw new Error(`${action} setzt --shared voraus.`);
+  if (medium === 'videos' && !shared) throw new Error('--medium videos setzt --shared voraus.');
   if (cookieStdin && !personal && !shared) throw new Error('--cookie-stdin setzt --all-categories oder --shared voraus.');
   if (!Number.isInteger(pages) || pages < (archive ? 0 : 1) || pages > 100) {
     throw new Error(`--pages muss zwischen ${archive ? 0 : 1} und 100 liegen.`);
@@ -1498,9 +1503,12 @@ async function main() {
         const result = exportPersonalCatalog(db, target);
         console.log(`${result.count} Bild-Hashes exportiert nach ${target}`);
       } else {
-        const out = resolve(project, 'site/index-data');
-        const result = shared ? exportSharedCatalog(db, out) : exportCatalog(db, out);
-        console.log(`${result.count} Bild-Hashes in ${result.packs.length} Indexdateien exportiert.`);
+        if (medium !== 'videos') {
+          const out = resolve(project, 'site/index-data');
+          const result = shared ? exportSharedCatalog(db, out) : exportCatalog(db, out);
+          console.log(`${result.count} Bild-Hashes in ${result.packs.length} Indexdateien exportiert.`);
+        }
+        if (medium === 'images') return;
         const videoOut = resolve(project, 'site/video-index-data');
         if (shared) {
           const video = exportSharedVideoCatalog(db, videoOut);

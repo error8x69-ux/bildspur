@@ -16,6 +16,8 @@ GitHub Actions plant den Import alle 15 Minuten. Jeder Lauf setzt am letzten ges
 
 Du kannst Pages auch manuell konfigurieren. Verwende ein öffentliches Repository mit `main` als Standardbranch, richte `BILDSPUR_PR0_SESSION` als Repository-Secret für GitHub Actions ein, wähle unter **Settings → Pages → Build and deployment** die Quelle **GitHub Actions** und starte den Workflow im Tab **Actions**. Ohne gemeinsamen Index und ohne eingerichteten Importzugang stellt der Workflow den SFW-Bestand bereit.
 
+Ein GitHub-Runner übernimmt den pr0gramm-Abruf und sichert den Checkpoint. Danach exportieren und komprimieren zwei weitere Runner den Bild- und Videoindex parallel aus demselben geprüften Datenstand. Der abschließende Build lädt beide Pakete aus demselben Workflow-Lauf und veröffentlicht sie zusammen. Das pr0gramm-Secret wird nur beim Abruf verwendet.
+
 ## Lokal starten
 
 Mit Node.js 24 oder neuer läuft die Vorschau ohne Paketinstallation.

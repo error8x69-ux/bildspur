@@ -24,16 +24,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  catalog:
+    name: Pr0-Archiv importieren
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 70
     permissions:
       contents: write
-      pages: read
+    outputs:
+      mode: ${{ steps.catalog.outputs.mode }}
+      ready: ${{ steps.verify.outputs.ready }}
+      digest: ${{ steps.checkpoint.outputs.digest }}
     steps:
-      - uses: actions/configure-pages@v5
-        id: pages
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -71,8 +73,8 @@ jobs:
           CATALOG_MODE: ${{ steps.catalog.outputs.mode }}
           BILDSPUR_PR0_SESSION: ${{ secrets.BILDSPUR_PR0_SESSION }}
         run: bash .github/scripts/import-catalog.sh
-      - name: Suchindex exportieren
-        id: export
+      - name: Importierten Index prüfen
+        id: verify
         env:
           CATALOG_MODE: ${{ steps.catalog.outputs.mode }}
         run: |
@@ -80,20 +82,115 @@ jobs:
           args=()
           if [[ "$CATALOG_MODE" == shared ]]; then args+=(--shared); fi
           if node tools/catalog.mjs verify "${args[@]}"; then
-            node tools/catalog.mjs export "${args[@]}"
             echo 'ready=yes' >> "$GITHUB_OUTPUT"
           elif [[ -s "data/.release-checkpoint-$CATALOG_MODE/active" ]]; then
             exit 1
           else
             echo '::warning::Noch keine Suchdaten verfügbar. Die Website wird mit leerem Index veröffentlicht.'
+            echo 'ready=no' >> "$GITHUB_OUTPUT"
           fi
       - name: Index-Checkpoint sichern
-        if: steps.export.outputs.ready == 'yes'
+        id: checkpoint
+        if: steps.verify.outputs.ready == 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
           CATALOG_MODE: ${{ steps.catalog.outputs.mode }}
-        run: bash .github/scripts/catalog-state.sh save "$CATALOG_MODE"
-      - run: npm run build -- --distributed
+        run: |
+          set -euo pipefail
+          bash .github/scripts/catalog-state.sh save "$CATALOG_MODE"
+          digest=$(<"data/.release-checkpoint-$CATALOG_MODE/digest")
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
+  index:
+    name: ${{ matrix.title }}
+    needs: catalog
+    if: needs.catalog.outputs.ready == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - medium: images
+            directory: index-data
+            title: Bildindex exportieren und packen
+          - medium: videos
+            directory: video-index-data
+            title: Videoindex exportieren und packen
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Gesicherten Indexstand wiederherstellen und exportieren
+        if: matrix.medium == 'images' || needs.catalog.outputs.mode == 'shared'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CATALOG_MODE: ${{ needs.catalog.outputs.mode }}
+          CATALOG_DIGEST: ${{ needs.catalog.outputs.digest }}
+          MEDIUM: ${{ matrix.medium }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/catalog-state.sh restore "$CATALOG_MODE"
+          digest=$(<"data/.release-checkpoint-$CATALOG_MODE/digest")
+          if [[ ! "$CATALOG_DIGEST" =~ ^[0-9a-f]{64}$ || "$digest" != "$CATALOG_DIGEST" ]]; then
+            echo 'Der wiederhergestellte Indexstand stimmt nicht mit dem Import überein.' >&2
+            exit 1
+          fi
+          args=(--medium "$MEDIUM")
+          if [[ "$CATALOG_MODE" == shared ]]; then args+=(--shared); fi
+          node tools/catalog.mjs export "${args[@]}"
+      - name: Pakete des Index komprimieren
+        env:
+          MEDIUM: ${{ matrix.medium }}
+        run: node tools/build.mjs --packs-only "$MEDIUM"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bildspur-${{ matrix.medium }}
+          path: dist/${{ matrix.directory }}
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+          overwrite: true
+
+  build:
+    name: Suchseite zusammenbauen
+    needs: [catalog, index]
+    if: >-
+      ${{ !cancelled() && needs.catalog.result == 'success' &&
+      ((needs.catalog.outputs.ready == 'yes' && needs.index.result == 'success') ||
+      (needs.catalog.outputs.ready == 'no' && needs.index.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      pages: read
+    steps:
+      - uses: actions/configure-pages@v5
+        id: pages
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@v4
+        if: needs.catalog.outputs.ready == 'yes'
+        with:
+          name: bildspur-images
+          path: site/index-data
+      - uses: actions/download-artifact@v4
+        if: needs.catalog.outputs.ready == 'yes'
+        with:
+          name: bildspur-videos
+          path: site/video-index-data
+      - name: Website und Indexverzeichnisse vorbereiten
+        run: node tools/build.mjs --distributed --prepared
       - name: Indexpakete verteilen und prüfen
         env:
           GH_TOKEN: ${{ github.token }}
