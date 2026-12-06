@@ -5,8 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { iterateVideoPack, sampleMs, videoFormat } from '../site/video-format.mjs';
-import { createPersonalAccess, discoverVideoPage, drainVideoJob, drainVideoQueue, exportSharedCatalog, exportSharedVideoCatalog, openCatalog, scanPage, verifyCatalog } from '../tools/catalog.mjs';
+import { ArchivePausedError } from '../tools/archive-pacer.mjs';
+import { createPersonalAccess, discoverVideoPage, drainVideoJob, drainVideoQueue, exportSharedCatalog, exportSharedVideoCatalog, openCatalog, runVideoWorker, scanPage, verifyCatalog } from '../tools/catalog.mjs';
 import { RetryableVideoError } from '../tools/video-import.mjs';
 
 const decodeImage = async () => ({ data: new Uint8Array(64), info: { width: 4, height: 4 } });
@@ -188,6 +190,92 @@ test('parallel Retry-After stops undispatched work and preserves the other claim
     assert.deepEqual(await discoverVideoPage(db, { ...options, refresh: true }), { paused: true, resumeAt });
     assert.deepEqual(await drainVideoJob(db, options), { paused: true, resumeAt });
     assert.deepEqual(lookedUp, [215, 214]);
+  } finally { db.close(); }
+});
+
+test('discovery wakes an idle lane while a previously queued video is still decoding', { timeout: 2000 }, async () => {
+  const db = openCatalog(':memory:', { shared: true });
+  const longClip = post(215, 1, 'mp4');
+  const shortClip = post(214, 2, 'webm');
+  const longDecoding = Promise.withResolvers();
+  const shortDecoding = Promise.withResolvers();
+  const decoded = [];
+  const access = {
+    async verify() { assert.fail('The shared session has already been verified'); },
+    async feed(url) {
+      const id = Number(url.searchParams.get('id'));
+      if (!id) await longDecoding.promise;
+      return Response.json({ items: [id === longClip.id ? longClip : shortClip], atEnd: true });
+    },
+    async image(url) { return new Response(url.pathname.match(/source-(\d+)\./)[1]); },
+  };
+  try {
+    db.prepare('INSERT INTO video_jobs(id,flags) VALUES (?,?)').run(longClip.id, longClip.flags);
+    await runVideoWorker(db, { access, verified: true, pages: 1, delay: 0, async videoDecode(reply) {
+      const id = Number(await reply.text());
+      if (id === longClip.id) {
+        longDecoding.resolve();
+        await shortDecoding.promise;
+      } else {
+        shortDecoding.resolve();
+      }
+      decoded.push(id);
+      return sample;
+    } });
+    assert.deepEqual(decoded, [shortClip.id, longClip.id]);
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM videos').get().count, 2);
+  } finally { db.close(); }
+});
+
+test('a late video job wakes a worker while the external producer is still running', { timeout: 2000 }, async () => {
+  const db = openCatalog(':memory:', { shared: true });
+  const item = post(215, 1, 'mp4');
+  const discovered = Promise.withResolvers();
+  const externalProducer = Promise.withResolvers();
+  const decoded = Promise.withResolvers();
+  const videoJobs = new EventTarget();
+  const deadline = AbortSignal.timeout(1500);
+  let verifications = 0;
+  const access = {
+    async verify() { verifications++; },
+    async feed(url) {
+      const id = Number(url.searchParams.get('id'));
+      if (!id) discovered.resolve();
+      return Response.json({ items: id ? [item] : [post(214, 1, 'jpg')], atEnd: true });
+    },
+    async image() { return new Response(Uint8Array.of(1)); },
+  };
+  try {
+    const worker = runVideoWorker(db, { access, pages: 1, delay: 0, deadline, videoJobs, externalProducer: externalProducer.promise, async videoDecode() {
+      decoded.resolve(true);
+      return sample;
+    } });
+    await discovered.promise;
+    await nextTurn();
+    db.prepare('INSERT INTO video_jobs(id,flags) VALUES (?,?)').run(item.id, item.flags);
+    videoJobs.dispatchEvent(new Event('queued'));
+    const woke = await Promise.race([decoded.promise, worker.then(() => false)]);
+    externalProducer.resolve();
+    await worker;
+    assert.equal(woke, true);
+    assert.equal(verifications, 1);
+    assert.equal(db.prepare('SELECT id FROM videos').get().id, item.id);
+  } finally { db.close(); }
+});
+
+test('a shared archive pause leaves a claimed but undispatched video attempt unchanged', async () => {
+  const db = openCatalog(':memory:', { shared: true });
+  const item = post(215, 1, 'mp4');
+  const resumeAt = Date.now() + 50_000;
+  const access = {
+    async feed() { return Response.json({ items: [item], atEnd: true }); },
+    async image() { throw new ArchivePausedError(resumeAt); },
+  };
+  try {
+    await discoverVideoPage(db, { access, delay: 0 });
+    assert.deepEqual(await drainVideoJob(db, { access, delay: 0 }), { paused: true, resumeAt });
+    assert.equal(db.prepare('SELECT attempts FROM video_jobs WHERE id = ?').get(item.id).attempts, 0);
+    assert.equal(db.prepare("SELECT 1 FROM state WHERE name = 'video_worker'").get(), undefined);
   } finally { db.close(); }
 });
 

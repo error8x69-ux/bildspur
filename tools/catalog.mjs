@@ -9,6 +9,7 @@ import { encodePersonalHeader } from '../site/personal-index.mjs';
 import { ageRestrictedFlags, allFlags, isPr0Flags, publicFlags } from '../site/pr0-flags.mjs';
 import { fingerprintsForIndexCrops } from '../site/query-variants.mjs';
 import { encodeVideoPack, maxVideoFrames, maxVideoPackBytes, sampleMs, validateVideoCatalog, videoFormat } from '../site/video-format.mjs';
+import { ArchivePausedError, createArchiveFetch } from './archive-pacer.mjs';
 import { requireVideoTools, sampleVideo } from './video-import.mjs';
 
 const project = fileURLToPath(new URL('../', import.meta.url));
@@ -331,14 +332,34 @@ async function readImageRow(item, { decode, shared, access, request, signal, fai
   }
 }
 
-async function readImageRows(db, images, { delay, deadline, now, ...options }) {
+function imageRequestSlots(db, delay, now) {
+  let nextStart = 0;
+  let ready = Promise.resolve();
+  return (load, signal) => {
+    const slot = ready.then(async () => {
+      let remaining = nextStart - performance.now();
+      while (remaining > 0) {
+        await wait(Math.ceil(remaining), undefined, { signal });
+        remaining = nextStart - performance.now();
+      }
+      signal.throwIfAborted();
+      checkImagePause(db, now());
+      const loading = load();
+      nextStart = performance.now() + delay;
+      // The gate advances as soon as the request starts, while the lane waits for its image.
+      return { loading };
+    });
+    ready = slot.catch(() => {});
+    return slot;
+  };
+}
+
+async function readImageRows(db, images, { startImage, lanes, deadline, now, ...options }) {
   const controller = new AbortController();
   const signal = deadline ? AbortSignal.any([deadline, controller.signal]) : controller.signal;
   const rows = new Array(images.length);
   let next = 0;
   let failure;
-  let nextStart = 0;
-  let ready = Promise.resolve();
   function failPage(error) {
     if (error instanceof SourceFailure && error.reason === 'rate-limit') pauseImageWorker(db, error.retryAfter, now());
     if (failure === undefined) {
@@ -352,21 +373,7 @@ async function readImageRows(db, images, { delay, deadline, now, ...options }) {
     try {
       while (next < images.length && !signal.aborted) {
         const index = next++;
-        const slot = ready.then(async () => {
-          let remaining = nextStart - performance.now();
-          while (remaining > 0) {
-            await wait(Math.ceil(remaining), undefined, { signal });
-            remaining = nextStart - performance.now();
-          }
-          signal.throwIfAborted();
-          checkImagePause(db, now());
-          const loading = readImageRow(images[index], settings);
-          nextStart = performance.now() + delay;
-          // The gate advances as soon as the request starts, while the lane waits for its image.
-          return { loading };
-        });
-        ready = slot.catch(() => {});
-        const { loading } = await slot;
+        const { loading } = await startImage(() => readImageRow(images[index], settings), signal);
         rows[index] = await loading;
       }
     } catch (error) {
@@ -374,24 +381,23 @@ async function readImageRows(db, images, { delay, deadline, now, ...options }) {
     }
   }
 
-  await Promise.all(Array.from({ length: Math.min(3, images.length) }, lane));
+  await Promise.all(Array.from({ length: Math.min(lanes, images.length) }, lane));
   if (failure !== undefined) throw failure;
   deadline?.throwIfAborted();
   return rows.filter(Boolean);
 }
 
-export async function scanPage(db, { refresh = false, request = fetch, decode, delay = 250, deadline, access, now = Date.now } = {}) {
+function imageMode(db, access) {
   const schema = db.prepare('PRAGMA user_version').get().user_version;
   const shared = schema === sharedSchema;
   const categorized = schema === personalSchema || shared;
   if (categorized !== Boolean(access)) throw new Error('Der Import passt nicht zum gewählten Index und zur pr0gramm-Sitzung.');
-  const state = checkpoint(db, 'scan');
-  if (refresh && !state.newest) throw new Error('Führe zuerst einen normalen scan aus.');
-  if (!refresh && state.historyDone) return { done: true, added: 0, skipped: 0 };
+  return { shared, categorized };
+}
+
+async function listImagePage(db, { cursor, newest, request, deadline, categorized, access, now }) {
   checkImagePause(db, now());
   deadline?.throwIfAborted();
-  const pending = refresh ? state.refresh ?? { floor: state.newest } : {};
-  const cursor = refresh ? pending.cursor : state.oldest;
   const url = new URL(source);
   url.searchParams.set('flags', categorized ? allFlags : publicFlags);
   if (cursor) url.searchParams.set('older', cursor);
@@ -407,24 +413,30 @@ export async function scanPage(db, { refresh = false, request = fetch, decode, d
   if (listed.length !== feed.items.length) throw new Error('Die pr0gramm-API liefert ungültige Post-IDs.');
   const items = listed.filter(item => !cursor || item.id < cursor);
   const atEnd = feed.atEnd === true;
-  if (!items.length && (!atEnd || (!cursor && !state.newest))) throw new Error('Die API-Seite bewegt den Import nicht weiter.');
+  if (!items.length && (!atEnd || (!cursor && !newest))) throw new Error('Die API-Seite bewegt den Import nicht weiter.');
   const oldest = items.length ? Math.min(...items.map(item => item.id)) : cursor;
   const top = items.length ? Math.max(...items.map(item => item.id)) : 0;
+  return { items, oldest, top, atEnd };
+}
+
+async function prepareImagePage(db, items, { shared, categorized, floor = 0, ...options }) {
   const hasRow = db.prepare('SELECT 1 FROM features WHERE id = ?');
   const images = [];
   const videos = [];
   for (const item of items) {
     const flagsAllowed = categorized ? isPr0Flags(item.flags) : item.flags === publicFlags;
-    if (!flagsAllowed || (refresh && item.id <= pending.floor)) continue;
+    if (!flagsAllowed || item.id <= floor) continue;
     if (shared && isVideo(item)) {
       videos.push(item);
       continue;
     }
     if (imagePath.test(item.image) && !hasRow.get(item.id)) images.push(item);
   }
-  const rows = await readImageRows(db, images, { delay, deadline, now, decode, shared, access, request });
-  const skipped = images.length - rows.length;
-  deadline?.throwIfAborted();
+  const rows = await readImageRows(db, images, { ...options, shared });
+  return { rows, videos, skipped: images.length - rows.length };
+}
+
+function commitImagePage(db, state, { oldest, top, atEnd }, { rows, videos, skipped }, { refresh, pending, shared, categorized }) {
   const done = Boolean(atEnd || (refresh && oldest && oldest <= pending.floor));
   const updated = { ...state, checkedAt: new Date().toISOString(), skippedImages: (state.skippedImages ?? 0) + skipped };
   if (refresh) {
@@ -456,10 +468,87 @@ export async function scanPage(db, { refresh = false, request = fetch, decode, d
     const queuedVideos = shared ? enqueueVideos(db, videos) : 0;
     saveCheckpoint(db, 'scan', updated);
     db.exec('COMMIT');
-    return shared ? { done, added, skipped, oldest, queuedVideos } : { done, added, skipped, oldest };
+    const result = shared ? { done, added, skipped, oldest, queuedVideos } : { done, added, skipped, oldest };
+    return { updated, result };
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
+  }
+}
+
+export async function scanPage(db, { refresh = false, request = fetch, decode, delay = 250, deadline, access, now = Date.now } = {}) {
+  const mode = imageMode(db, access);
+  const state = checkpoint(db, 'scan');
+  if (refresh && !state.newest) throw new Error('Führe zuerst einen normalen scan aus.');
+  if (!refresh && state.historyDone) return { done: true, added: 0, skipped: 0 };
+  const pending = refresh ? state.refresh ?? { floor: state.newest } : {};
+  const cursor = refresh ? pending.cursor : state.oldest;
+  const options = { ...mode, request, decode, deadline, access, now, startImage: imageRequestSlots(db, delay, now), lanes: 3 };
+  const page = await listImagePage(db, { ...options, cursor, newest: state.newest });
+  const prepared = await prepareImagePage(db, page.items, { ...options, floor: pending.floor });
+  deadline?.throwIfAborted();
+  return commitImagePage(db, state, page, prepared, { ...mode, refresh, pending }).result;
+}
+
+export async function scanArchivePages(db, { pages, request = fetch, decode, delay = 0, deadline, access, now = Date.now, onPage } = {}) {
+  if (!Number.isInteger(pages) || pages < 1) throw new RangeError('Der Archivimport benötigt mindestens eine Seite.');
+  const mode = imageMode(db, access);
+  const controller = new AbortController();
+  const signal = deadline ? AbortSignal.any([deadline, controller.signal]) : controller.signal;
+  const options = { ...mode, request, decode, deadline: signal, access, now, startImage: imageRequestSlots(db, delay, now), lanes: 2 };
+  let state = checkpoint(db, 'scan');
+  let cursor = state.oldest;
+  let end = Boolean(state.historyDone);
+  let planned = 0;
+  let stopped = false;
+  let planningFailure;
+  const pending = [];
+  const total = { pages: 0, added: 0, skipped: 0, queuedVideos: 0, oldest: cursor, done: end };
+
+  try {
+    while (pending.length || (!end && !stopped && planned < pages)) {
+      while (pending.length < 3 && !end && !stopped && planned < pages) {
+        let page;
+        try {
+          page = await listImagePage(db, { ...options, cursor, newest: state.newest });
+        } catch (error) {
+          planningFailure = error;
+          stopped = true;
+          break;
+        }
+        if (stopped) break;
+        cursor = page.oldest;
+        end = page.atEnd;
+        planned++;
+        const processing = prepareImagePage(db, page.items, options).then(
+          result => ({ result }),
+          failure => {
+            stopped = true;
+            return { failure };
+          },
+        );
+        pending.push({ page, processing });
+      }
+      if (!pending.length) break;
+      const { page, processing } = pending.shift();
+      const outcome = await processing;
+      if ('failure' in outcome) throw outcome.failure;
+      // Completion of this page is independent of later prefetched pages.
+      const { updated, result } = commitImagePage(db, state, page, outcome.result, mode);
+      state = updated;
+      total.pages++;
+      total.added += result.added;
+      total.skipped += result.skipped;
+      total.queuedVideos += result.queuedVideos ?? 0;
+      total.oldest = result.oldest;
+      total.done = result.done;
+      onPage?.(result, total.pages);
+    }
+    if (planningFailure) throw planningFailure;
+    return total;
+  } finally {
+    controller.abort();
+    await Promise.all(pending.map(({ processing }) => processing));
   }
 }
 
@@ -471,11 +560,24 @@ function videoSession(db, access) {
 
 const videoActivity = new WeakMap();
 
+function getVideoActivity(db) {
+  let activity = videoActivity.get(db);
+  if (!activity) {
+    activity = { ids: new Set(), requestAfter: 0 };
+    videoActivity.set(db, activity);
+  }
+  return activity;
+}
+
 class VideoImportPaused extends Error {
   constructor(resumeAt) {
     super('Der Quellserver hat den Import pausiert.');
     this.resumeAt = resumeAt;
   }
+}
+
+function isVideoImportPause(error) {
+  return error instanceof VideoImportPaused || error instanceof ArchivePausedError;
 }
 
 function pacedVideoAccess(db, activity, access, delay, now) {
@@ -534,6 +636,7 @@ export async function discoverVideoPage(db, { access, refresh = false, deadline,
     feed = await response.json();
   } catch (error) {
     deadline?.throwIfAborted();
+    if (isVideoImportPause(error)) return { paused: true, resumeAt: error.resumeAt };
     if (!(error instanceof TypeError || error instanceof SyntaxError)) throw error;
     return { deferred: true };
   }
@@ -612,7 +715,7 @@ async function importVideo(job, { access, videoDecode, deadline, delay }) {
       return { flags: item.flags, durationMs, hashes };
     } catch (error) {
       deadline?.throwIfAborted();
-      if (error instanceof VideoImportPaused) throw error;
+      if (isVideoImportPause(error)) throw error;
       const next = error instanceof SourceFailure ? error : new SourceFailure('http');
       if (next.reason === 'rate-limit' || next.reason === 'authentication') throw next;
       if (!failure || transientVideoFailures.has(next.reason) ||
@@ -627,11 +730,7 @@ export async function drainVideoJob(db, { access, videoDecode = sampleVideo, dea
   deadline?.throwIfAborted();
   const resumeAt = catalogImportResumeAt(db);
   if (resumeAt > now()) return { paused: true, resumeAt };
-  let activity = videoActivity.get(db);
-  if (!activity) {
-    activity = { ids: new Set(), requestAfter: 0 };
-    videoActivity.set(db, activity);
-  }
+  const activity = getVideoActivity(db);
   const job = db.prepare(`SELECT id, attempts, failure FROM video_jobs WHERE unavailable = 0 AND next_attempt_ms <= ?
     ORDER BY next_attempt_ms DESC, id DESC LIMIT ?`).all(now(), activity.ids.size + 1)
     .find(candidate => !activity.ids.has(candidate.id));
@@ -653,7 +752,7 @@ async function finishVideoJob(db, job, options, now) {
     video = await importVideo(job, options);
     deadline?.throwIfAborted();
   } catch (error) {
-    if (error instanceof VideoImportPaused) return { paused: true, resumeAt: error.resumeAt };
+    if (isVideoImportPause(error)) return { paused: true, resumeAt: error.resumeAt };
     failure = error instanceof SourceFailure ? error : new SourceFailure(deadline?.aborted || error?.retryable ? 'processing' : 'http');
   }
   const finishedAt = now();
@@ -689,15 +788,19 @@ async function finishVideoJob(db, job, options, now) {
   }
 }
 
-export async function drainVideoQueue(db, { onResult = () => {}, ...options } = {}) {
+export async function drainVideoQueue(db, { onResult = () => {}, waitForWork, shouldStop, ...options } = {}) {
   let stopped = false;
   async function work() {
     try {
-      while (!stopped && !options.deadline?.aborted) {
+      while (!stopped && !options.deadline?.aborted && !shouldStop?.()) {
+        const nextWork = waitForWork?.();
         const result = await drainVideoJob(db, options);
         onResult(result);
         if (result.paused) stopped = true;
-        if (result.idle) return;
+        if (result.idle) {
+          if (!nextWork) return;
+          await nextWork;
+        }
       }
     } catch (error) {
       if (options.deadline?.aborted && error === options.deadline.reason) return;
@@ -940,7 +1043,7 @@ async function readSession(cookieStdin) {
   });
 }
 
-async function runVideoWorker(db, { access, deadline, pages, seconds }) {
+export async function runVideoWorker(db, { access, deadline, pages, seconds, verified = false, delay, videoDecode, externalProducer, videoJobs }) {
   const logPause = resumeAt => console.log(`Videoimport pausiert bis ${new Date(resumeAt).toISOString()}.`);
   const resumeAt = catalogImportResumeAt(db);
   if (resumeAt > Date.now()) {
@@ -948,45 +1051,88 @@ async function runVideoWorker(db, { access, deadline, pages, seconds }) {
     return;
   }
   try {
-    await access.verify(deadline);
+    if (!verified) await access.verify(deadline);
   } catch (error) {
     if (deadline?.aborted) return;
-    const pause = error instanceof SourceFailure && pauseVideoWorker(db, error, Date.now());
+    const pause = isVideoImportPause(error) ? error : error instanceof SourceFailure && pauseVideoWorker(db, error, Date.now());
     if (!pause) throw error;
     logPause(pause.resumeAt);
     return;
   }
 
-  const historyBudget = seconds ? AbortSignal.any([deadline, AbortSignal.timeout(Math.ceil(seconds * 200))]) : undefined;
+  const historyTimeout = seconds ? AbortSignal.timeout(Math.ceil(seconds * 200)) : undefined;
+  const historyBudget = deadline && historyTimeout ? AbortSignal.any([deadline, historyTimeout]) : deadline ?? historyTimeout;
+  const pace = delay === undefined ? {} : { delay };
+  const discoveryAccess = pacedVideoAccess(db, getVideoActivity(db), access, delay ?? 250, Date.now);
   let discovered = 0;
-  for (let page = 0; page < pages; page++) {
-    const state = checkpoint(db, 'video_feed');
-    const refresh = Boolean(state.newest) && (state.historyDone || (page === 0 && pages > 1));
-    let result;
-    try { result = await discoverVideoPage(db, { access, refresh, deadline: historyBudget }); }
-    catch (error) {
-      if (!historyBudget?.aborted) throw error;
-      break;
-    }
-    if (result.paused) {
-      logPause(result.resumeAt);
-      return;
-    }
-    discovered += result.queued ?? 0;
-    if ((result.done && (!refresh || state.historyDone)) || result.deferred) break;
-  }
-
   let indexed = 0;
   let unavailable = 0;
   let retry = 0;
   let pausedUntil = 0;
-  await drainVideoQueue(db, { access, deadline, onResult(result) {
-    if (result.indexed) indexed++;
-    if (result.unavailable) unavailable++;
-    if (result.retry) retry++;
-    if (result.paused) pausedUntil = Math.max(pausedUntil, result.resumeAt);
-    if (result.id && result.reason) console.log(`Video #${result.id} ${result.retry ? 'zurückgestellt' : 'nicht indexierbar'} (${result.reason}).`);
-  } });
+  let discovering = true;
+  let externalActive = Boolean(externalProducer);
+  let nextWork = Promise.withResolvers();
+  function notify() {
+    const waiting = nextWork;
+    nextWork = Promise.withResolvers();
+    waiting.resolve();
+  }
+  function recordPause(resumeAt) {
+    pausedUntil = Math.max(pausedUntil, resumeAt);
+    notify();
+  }
+  async function discover() {
+    try {
+      for (let page = 0; page < pages && !historyBudget?.aborted && !pausedUntil; page++) {
+        const state = checkpoint(db, 'video_feed');
+        const refresh = Boolean(state.newest) && (state.historyDone || (page === 0 && pages > 1));
+        const result = await discoverVideoPage(db, { access: discoveryAccess, refresh, deadline: historyBudget, ...pace });
+        if (result.paused) {
+          recordPause(result.resumeAt);
+          break;
+        }
+        if (result.queued) {
+          discovered += result.queued;
+          notify();
+        }
+        if ((result.done && (!refresh || state.historyDone)) || result.deferred) break;
+      }
+    } catch (error) {
+      if (!historyBudget?.aborted) throw error;
+    } finally {
+      discovering = false;
+      notify();
+    }
+  }
+  if (externalActive) {
+    const finish = () => {
+      externalActive = false;
+      notify();
+    };
+    Promise.resolve(externalProducer).then(finish, finish);
+  }
+  videoJobs?.addEventListener('queued', notify);
+  deadline?.addEventListener('abort', notify, { once: true });
+  let workers;
+  try {
+    workers = await Promise.allSettled([discover(), drainVideoQueue(db, {
+      access, deadline, videoDecode, ...pace,
+      waitForWork: () => !pausedUntil && (discovering || externalActive) ? nextWork.promise : undefined,
+      shouldStop: () => Boolean(pausedUntil),
+      onResult(result) {
+        if (result.indexed) indexed++;
+        if (result.unavailable) unavailable++;
+        if (result.retry) retry++;
+        if (result.paused) recordPause(result.resumeAt);
+        if (result.id && result.reason) console.log(`Video #${result.id} ${result.retry ? 'zurückgestellt' : 'nicht indexierbar'} (${result.reason}).`);
+      },
+    })]);
+  } finally {
+    videoJobs?.removeEventListener('queued', notify);
+    deadline?.removeEventListener('abort', notify);
+  }
+  const failed = workers.find(result => result.status === 'rejected');
+  if (failed) throw failed.reason;
   if (pausedUntil) logPause(pausedUntil);
   console.log(`${discovered} weitere Videos im Archiv gefunden, ${indexed} indexiert, ${retry} zurückgestellt, ${unavailable} nicht indexierbar.`);
 }
@@ -1008,12 +1154,73 @@ export function verifyCatalog(file, { personal = false, shared = false } = {}) {
   } finally { db.close(); }
 }
 
+async function importArchiveImages(db, { access, decode, deadline, pages, report, videoJobs }) {
+  const options = { access, decode, deadline, delay: 0 };
+  if (checkpoint(db, 'scan').newest) {
+    const refreshDeadline = AbortSignal.any([deadline, AbortSignal.timeout(450000)]);
+    try {
+      for (let page = 0; page < 24; page++) {
+        const result = await scanPage(db, { ...options, refresh: true, deadline: refreshDeadline });
+        if (result.queuedVideos) videoJobs.dispatchEvent(new Event('queued'));
+        if (result.added || result.queuedVideos) {
+          report(`Neu: ${result.added} Bilder, ${result.queuedVideos} Videos vorgemerkt.`);
+        }
+        if (result.done) break;
+      }
+    } catch (error) {
+      if (!refreshDeadline.aborted || deadline.aborted) throw error;
+      report('Aktuelle Beiträge werden im nächsten Lauf weiter ergänzt.');
+    }
+  }
+  if (pages) await scanArchivePages(db, { ...options, pages, onPage(result, page) {
+    if (result.queuedVideos) videoJobs.dispatchEvent(new Event('queued'));
+    report(`Archivseite ${page}: ${result.added} Bilder neu, ${result.skipped} übersprungen, bis #${result.oldest ?? '?'}.`);
+  } });
+}
+
+export async function runArchiveImport(db, {
+  session, decode, pages, seconds, videoPages = 100, request = fetch, report = console.log,
+}) {
+  const deadline = AbortSignal.timeout(seconds * 1000);
+  const logPause = resumeAt => report(`pr0gramm-Import pausiert bis ${new Date(resumeAt).toISOString()}.`);
+  const getResumeAt = () => catalogImportResumeAt(db);
+  if (getResumeAt() > Date.now()) {
+    logPause(getResumeAt());
+    return;
+  }
+  const access = createPersonalAccess(session, createArchiveFetch({
+    request, getResumeAt, onRateLimit: header => pauseImageWorker(db, header, Date.now()),
+  }));
+  try { await access.verify(deadline); }
+  catch (error) {
+    if (getResumeAt() > Date.now()) { logPause(getResumeAt()); return; }
+    if (deadline.aborted) return;
+    throw error;
+  }
+
+  report('Bildseiten und Video-Warteschlange werden gleichzeitig bearbeitet.');
+  const videoJobs = new EventTarget();
+  const images = importArchiveImages(db, { access, decode, deadline, pages, report, videoJobs });
+  const videos = runVideoWorker(db, {
+    access, deadline, pages: videoPages, seconds, delay: 0, verified: true, externalProducer: images, videoJobs,
+  });
+  const outcomes = await Promise.allSettled([images, videos]);
+  const names = ['Bildimport', 'Videoimport'];
+  for (const [index, outcome] of outcomes.entries()) {
+    if (outcome.status !== 'rejected' || outcome.reason instanceof ArchivePausedError || deadline.aborted || getResumeAt() > Date.now()) continue;
+    report(`::warning::${names[index]} unterbrochen. ${outcome.reason.message}`);
+  }
+  if (getResumeAt() > Date.now()) logPause(getResumeAt());
+  if (deadline.aborted) report('Zeitbudget erreicht. Der nächste Lauf setzt am gespeicherten Stand fort.');
+}
+
 async function main() {
   const [action, ...args] = process.argv.slice(2);
-  if (!['scan', 'videos', 'export', 'verify'].includes(action)) throw new Error('Verwendung: node tools/catalog.mjs scan|videos|export|verify [--all-categories|--shared]');
-  const imports = action === 'scan' || action === 'videos';
-  let pages = 5;
-  let seconds;
+  const archive = action === 'archive';
+  if (!['scan', 'videos', 'archive', 'export', 'verify'].includes(action)) throw new Error('Verwendung: node tools/catalog.mjs scan|videos|archive|export|verify [--all-categories|--shared]');
+  const imports = archive || action === 'scan' || action === 'videos';
+  let pages = archive ? 100 : 5;
+  let seconds = archive ? 2200 : undefined;
   let refresh = false;
   let personal = false;
   let shared = false;
@@ -1028,9 +1235,11 @@ async function main() {
     else throw new Error(`Unbekanntes Argument: ${args[i]}`);
   }
   if (personal && shared) throw new Error('Wähle genau einen Index aus.');
-  if (action === 'videos' && !shared) throw new Error('videos setzt --shared voraus.');
+  if ((action === 'videos' || archive) && !shared) throw new Error(`${action} setzt --shared voraus.`);
   if (cookieStdin && !personal && !shared) throw new Error('--cookie-stdin setzt --all-categories oder --shared voraus.');
-  if (!Number.isInteger(pages) || pages < 1 || pages > 100) throw new Error('--pages muss zwischen 1 und 100 liegen.');
+  if (!Number.isInteger(pages) || pages < (archive ? 0 : 1) || pages > 100) {
+    throw new Error(`--pages muss zwischen ${archive ? 0 : 1} und 100 liegen.`);
+  }
   if (seconds !== undefined && (!Number.isInteger(seconds) || seconds < 1 || seconds > 3600)) {
     throw new Error('--seconds muss zwischen 1 und 3600 liegen.');
   }
@@ -1040,7 +1249,7 @@ async function main() {
     console.log(`${imageCount} Bild-Hashes${shared ? ` und ${videoCount} Videos` : ''}; Indexdatenbank ist gültig.`);
     return;
   }
-  if (action === 'videos') await requireVideoTools();
+  if (action === 'videos' || archive) await requireVideoTools();
   const db = openCatalog(file, { personal, shared });
   try {
     if (action === 'export') {
@@ -1070,7 +1279,8 @@ async function main() {
         return;
       }
     }
-    const access = personal || shared ? createPersonalAccess(await readSession(cookieStdin)) : undefined;
+    const session = personal || shared ? await readSession(cookieStdin) : undefined;
+    const access = !archive && session !== undefined ? createPersonalAccess(session) : undefined;
     const deadline = seconds ? AbortSignal.timeout(seconds * 1000) : undefined;
     if (action === 'videos') {
       await runVideoWorker(db, { access, deadline, pages, seconds });
@@ -1079,6 +1289,10 @@ async function main() {
     const { default: sharp } = await import('sharp');
     const decode = bytes => sharp(bytes, { limitInputPixels: maxPixels }).autoOrient()
       .toColorspace('srgb').ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    if (archive) {
+      await runArchiveImport(db, { session, decode, pages, seconds });
+      return;
+    }
     try { await access?.verify(deadline); }
     catch (error) {
       if (error instanceof SourceFailure && error.reason === 'rate-limit') pauseImageWorker(db, error.retryAfter, Date.now());

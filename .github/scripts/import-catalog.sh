@@ -67,17 +67,10 @@ images() {
   fi
 }
 
-videos() {
-  if [[ "$mode" != shared || "$event" == push || ! -f "$db" ]]; then return; fi
-  if ! catalog videos --pages 100 --seconds "$video_seconds"; then
-    echo '::warning::Videoimport unterbrochen. Die gespeicherte Warteschlange wird beim nächsten Lauf fortgesetzt.'
+if [[ "$mode" == shared && "$event" != push ]]; then
+  if ! catalog archive --pages "$pages" --seconds "$video_seconds"; then
+    echo '::warning::Archivimport unterbrochen. Der nächste Lauf setzt am gespeicherten Stand fort.'
   fi
-}
-
-if [[ "$first" == videos ]]; then
-  videos
-  images
 else
   images
-  videos
 fi

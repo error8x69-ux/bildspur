@@ -12,7 +12,7 @@ on:
         type: number
         default: 24
       video_seconds:
-        description: Zeitbudget für Videos in Sekunden (1-2200)
+        description: Zeitbudget für den parallelen Archivimport in Sekunden (1-2200)
         type: number
         default: 2200
 
