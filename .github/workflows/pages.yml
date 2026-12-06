@@ -3,9 +3,6 @@ name: Bildspur auf GitHub Pages
 on:
   push:
     branches: [main]
-  schedule:
-    - cron: '7,22,37 * * * *'
-    - cron: '52 * * * *'
   workflow_dispatch:
     inputs:
       history_pages:
@@ -35,20 +32,24 @@ on:
       tested_revision:
         description: Geprüfte Commit-ID eines vorherigen Archivlaufs
         type: string
+      scheduled_archive:
+        description: Automatischer Start durch den Archivzeitplan
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: github-pages
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   catalog:
     name: Pr0-Archiv importieren
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 150 || 85 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && !(github.actor == 'github-actions[bot]' && inputs.scheduled_archive) && 150 || 85 }}
     permissions:
       contents: write
     outputs:
@@ -75,7 +76,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHARED_ENABLED: ${{ secrets.BILDSPUR_PR0_SESSION != '' && 'yes' || 'no' }}
-          PUBLIC_ONLY: ${{ (inputs.public_only && !inputs.probe_rate) || github.event.schedule == '7,22,37 * * * *' }}
+          PUBLIC_ONLY: ${{ inputs.public_only && !inputs.probe_rate }}
         run: |
           set -euo pipefail
           bash .github/scripts/catalog-state.sh restore shared
@@ -101,9 +102,8 @@ jobs:
       - name: Stand des Archivimports vor dem Abruf erfassen
         if: >-
           steps.catalog.outputs.mode == 'shared' &&
-          (github.event_name == 'schedule' ||
-          (github.event_name == 'workflow_dispatch' && inputs.continue_archive &&
-          !inputs.probe_rate && inputs.history_pages > 0))
+          github.event_name == 'workflow_dispatch' && inputs.continue_archive &&
+          !inputs.probe_rate && inputs.history_pages > 0
         env:
           PUBLIC_ONLY: ${{ steps.catalog.outputs.public_only }}
         run: |
@@ -117,8 +117,14 @@ jobs:
           RATE_PROBE: ${{ inputs.probe_rate }}
           CATALOG_MODE: ${{ steps.catalog.outputs.mode }}
           PUBLIC_ONLY: ${{ steps.catalog.outputs.public_only }}
+          SCHEDULED_ARCHIVE: ${{ github.actor == 'github-actions[bot]' && inputs.scheduled_archive }}
           BILDSPUR_PR0_SESSION: ${{ steps.catalog.outputs.public_only != 'true' && secrets.BILDSPUR_PR0_SESSION || '' }}
-        run: bash .github/scripts/import-catalog.sh
+        run: |
+          if [[ "$SCHEDULED_ARCHIVE" == true ]]; then
+            GITHUB_EVENT_NAME=schedule bash .github/scripts/import-catalog.sh
+          else
+            bash .github/scripts/import-catalog.sh
+          fi
       - name: Importierten Index prüfen
         id: verify
         env:
@@ -252,13 +258,18 @@ jobs:
       needs.catalog.outputs.mode == 'shared' && needs.deploy.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: github-pages-archive-dispatch
     permissions:
+      contents: read
       actions: write
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Import am gesicherten Stand fortsetzen
         env:
           GH_TOKEN: ${{ github.token }}
           PUBLIC_ONLY: ${{ needs.catalog.outputs.public_only }}
         run: |
-          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main \
-            --field "tested_revision=$GITHUB_SHA" --field "public_only=$PUBLIC_ONLY"
+          bash .github/scripts/queue-archive.sh "$PUBLIC_ONLY" --field "tested_revision=$GITHUB_SHA"
