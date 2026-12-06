@@ -134,7 +134,7 @@ async function verifyPages(url) {
       const pack = data.packs.find(item => item.rowBytes === cropRowBytes) ?? data.packs[0];
       const validImages = Number.isInteger(data.count) && (data.count === 0 ? !pack :
         data.count > 0 && Number.isInteger(pack?.count) && /^p-[0-9a-f]{20}\.bin$/.test(pack?.file));
-      if (videos && home.ok && (await home.text()).includes('<title>Bildspur') && data?.format === format && data.audience === 'shared' &&
+      if (videos && home.ok && (await home.text()).includes('<title>hurens0hn rep0st') && data?.format === format && data.audience === 'shared' &&
           validImages && (data.count || videos.count) && data.packs.every(item => isPr0Flags(item.flags))) {
         const [worker, videoWorker, index, clipPack] = await Promise.all([
           fetch(new URL('search-worker.mjs', base), { ...options, method: 'HEAD' }),

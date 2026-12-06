@@ -134,7 +134,7 @@ jobs:
           elif [[ -s "data/.release-checkpoint-$CATALOG_MODE/active" ]]; then
             exit 1
           else
-            echo '::warning::Noch keine Suchdaten verfügbar. Die Website startet mit den lokalen Beispielen.'
+            echo '::warning::Noch keine Suchdaten verfügbar. Die Website wird mit leerem Index veröffentlicht.'
           fi
       - name: Index-Checkpoint sichern
         if: steps.export.outputs.ready == 'yes'
