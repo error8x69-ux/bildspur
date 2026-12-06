@@ -512,6 +512,68 @@ test('a fresh shared catalog can verify and export with video coverage before an
   }
 });
 
+test('the common scan verifies a video-only database and exports its head refresh', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bildspur-video-catalog-'));
+  const path = join(dir, 'shared.sqlite');
+  const db = openCatalog(path, { shared: true });
+  let items = [post(120, 2, 'mp4')];
+  const access = {
+    async feed() { return Response.json({ items, atEnd: true }); },
+    async image() { return new Response(Uint8Array.of(1)); },
+  };
+  try {
+    await scanPage(db, { access, delay: 0 });
+    await drainVideoJob(db, { access, delay: 0, videoDecode: async () => sample });
+    assert.deepEqual(verifyCatalog(path, { shared: true }), { imageCount: 0, videoCount: 1 });
+
+    items = [post(125, 4, 'webm'), post(120, 2, 'mp4')];
+    assert.equal((await scanPage(db, { access, refresh: true, delay: 0 })).queuedVideos, 1);
+    const { coverage } = exportSharedVideoCatalog(db, join(dir, 'index'));
+    assert.deepEqual(coverage, { newestId: 125, oldestId: 120, historyComplete: true, refreshPending: false,
+      backfillPending: false, discoveredVideos: 2, indexedVideos: 1, pendingVideos: 1, retryVideos: 0, unavailableVideos: 0 });
+    assert.equal(db.prepare("SELECT name FROM state WHERE name = 'video_feed'").get(), undefined);
+  } finally {
+    db.close();
+    assert.ok(dir.startsWith(join(tmpdir(), 'bildspur-video-catalog-')));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('video coverage joins common and legacy checkpoints only across verified post IDs', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bildspur-video-catalog-'));
+  const db = openCatalog(':memory:', { shared: true });
+  const save = db.prepare('INSERT OR REPLACE INTO state (name,value) VALUES (?,?)');
+  try {
+    save.run('scan', JSON.stringify({ newest: 1000, oldest: 900 }));
+    save.run('video_feed', JSON.stringify({ newest: 898, oldest: 100, historyDone: true }));
+    const disjoint = exportSharedVideoCatalog(db, dir).coverage;
+    assert.deepEqual([disjoint.newestId, disjoint.oldestId, disjoint.oldestFirstThroughId], [1000, 900, 898]);
+    assert.equal(disjoint.historyComplete, false);
+    assert.equal(disjoint.backfillPending, true);
+
+    save.run('video_feed', JSON.stringify({ newest: 899, oldest: 100, historyDone: true }));
+    const joined = exportSharedVideoCatalog(db, dir).coverage;
+    assert.deepEqual([joined.newestId, joined.oldestId], [1000, 100]);
+    assert.equal(joined.historyComplete, true);
+
+    save.run('video_feed', JSON.stringify({ newest: 950, oldest: 500 }));
+    save.run('scan_from_oldest', JSON.stringify({ newest: 498, historyDone: true }));
+    const missing = exportSharedVideoCatalog(db, dir).coverage;
+    assert.equal(missing.oldestId, 500);
+    assert.equal(missing.historyComplete, false);
+
+    save.run('archive_sections', JSON.stringify({ sections: [{ name: 'scan_section_1', after: 498, through: 499 }] }));
+    save.run('scan_section_1', JSON.stringify({ newest: 499, sectionDone: true }));
+    const complete = exportSharedVideoCatalog(db, dir).coverage;
+    assert.equal(complete.oldestFirstThroughId, 499);
+    assert.equal(complete.historyComplete, true);
+  } finally {
+    db.close();
+    assert.ok(dir.startsWith(join(tmpdir(), 'bildspur-video-catalog-')));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('canonical video delivery follows only allowlisted redirects preserving the video path', async () => {
   const file = post(210, 2, 'mp4', 100);
   const called = [];

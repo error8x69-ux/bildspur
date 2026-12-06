@@ -5,10 +5,11 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { catalogImportResumeAt, exportSharedCatalog, openCatalog, runArchiveImport } from '../tools/catalog.mjs';
 
-test('one verified session starts both archive ends and video discovery together', { timeout: 8000 }, async () => {
+test('one verified session indexes both archive ends and videos without a duplicate feed', { timeout: 8000 }, async () => {
   const db = openCatalog(':memory:', { shared: true });
   try {
     const item = { id: 101, image: '2026/12/06/new.jpg', flags: 1, created: 101 };
+    const video = { ...item, id: 102, image: '2026/12/06/new.mp4' };
     const oldItems = [1, 4].map(id => ({ ...item, id, image: `2007/01/01/old-${id}.jpg`, created: id }));
     const media = Buffer.from([8, 3, 5]);
     const both = Promise.withResolvers();
@@ -16,10 +17,15 @@ test('one verified session starts both archive ends and video discovery together
     let feeds = 0;
     let ascendingFeeds = 0;
     await runArchiveImport(db, {
-      session: 'archive-test', pages: 1, videoPages: 1, seconds: 5, report() {},
+      session: 'archive-test', pages: 1, seconds: 5, report() {},
       decode(bytes) {
         assert.deepEqual(bytes, media);
         return { data: Buffer.from([12, 31, 99, 255]), info: { width: 1, height: 1 } };
+      },
+      async videoDecode(reply, extension) {
+        assert.equal(extension, 'mp4');
+        assert.deepEqual(Buffer.from(await reply.arrayBuffer()), media);
+        return { durationMs: 2000, hashes: Uint32Array.of(12, 31) };
       },
       async request(value, { signal }) {
         const url = new URL(value);
@@ -32,7 +38,8 @@ test('one verified session starts both archive ends and video discovery together
             return Response.json({ excludedFlags: [] });
           case '/api/items/get':
             if (url.searchParams.get('older') === '4') return Response.json({ items: [oldItems[0]], atEnd: true });
-            if (++feeds === 3) both.resolve();
+            assert.equal(url.searchParams.has('id'), false);
+            if (++feeds === 2) both.resolve();
             await Promise.race([both.promise, new Promise((_, reject) => {
               signal.addEventListener('abort', () => reject(signal.reason), { once: true });
             })]);
@@ -40,8 +47,9 @@ test('one verified session starts both archive ends and video discovery together
               ascendingFeeds++;
               return Response.json({ items: oldItems, atStart: false });
             }
-            return Response.json({ items: [item], atEnd: false });
+            return Response.json({ items: [video, item], atEnd: false });
           default:
+            if (url.pathname === `/${video.image}`) return new Response(media);
             assert.equal(url.host, 'img.pr0.app');
             assert.ok([item, ...oldItems].some(post => url.pathname === `/${post.image}`));
             return new Response(media);
@@ -50,13 +58,14 @@ test('one verified session starts both archive ends and video discovery together
     });
 
     assert.deepEqual(verification, ['age', 'categories']);
-    assert.equal(feeds, 3);
+    assert.equal(feeds, 2);
     assert.equal(ascendingFeeds, 1);
     assert.deepEqual(db.prepare('SELECT id FROM features ORDER BY id').all().map(row => row.id), [1, 4, item.id]);
     const progress = Object.fromEntries(db.prepare('SELECT name, value FROM state').all().map(row => [row.name, JSON.parse(row.value)]));
     assert.equal(progress.scan.oldest, item.id);
     assert.equal(progress.scan_from_oldest.newest, 4);
-    assert.equal(progress.video_feed.oldest, item.id);
+    assert.equal(progress.video_feed, undefined);
+    assert.equal(db.prepare('SELECT id FROM videos').get()?.id, video.id);
   } finally { db.close(); }
 });
 

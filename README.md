@@ -18,6 +18,8 @@ Du kannst Pages auch manuell konfigurieren. Verwende ein öffentliches Repositor
 
 Ein GitHub-Runner übernimmt den pr0gramm-Abruf und sichert den Checkpoint. Danach exportieren und komprimieren zwei weitere Runner den Bild- und Videoindex parallel aus demselben geprüften Datenstand. Der abschließende Build lädt beide Pakete aus demselben Workflow-Lauf und veröffentlicht sie zusammen. Das pr0gramm-Secret wird nur beim Abruf verwendet.
 
+Bild- und Videofunde kommen aus denselben Archivseiten. Nach der Prüfung einer Seite können die Videoworker schon mit den gefundenen Clips beginnen, während die Bilder noch laden. Falls ein älterer Checkpoint bei der Bildsuche Videos übersprungen hat, erfasst ein separater Videolauf diese Lücken.
+
 Der manuelle Lauf kann das Importtempo messen. Nach Ablauf einer von pr0gramm vorgegebenen Pause arbeitet er sechs Minuten mit zwei und anschließend acht Minuten mit drei Anfragestarts pro Sekunde. Die Messung endet beim ersten HTTP 429. Die Ergebnisse stehen im Protokoll des Importjobs.
 
 ## Lokal starten

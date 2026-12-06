@@ -48,6 +48,10 @@ test('the archive pace probe measures the two fixed real dispatch windows', asyn
   assert.equal(summary.phases[0].measuredRate, 2 / 360);
   assert.deepEqual(summary.phases[1].media, { api: 0, images: 0, videos: 2, other: 0 });
   assert.deepEqual(summary.phases[0].statuses, { 200: 2 });
+  assert.equal(summary.rateLimitMedium, null);
+  assert.deepEqual(summary.phases[0].statusesByMedium, { api: {}, images: { 200: 2 }, videos: {}, other: {} });
+  assert.deepEqual(summary.phases[1].statusesByMedium, { api: {}, images: {}, videos: { 200: 2 }, other: {} });
+  assert.match(lines.join('\n'), /Bilder 2 \(HTTP 200: 2\)/);
   assert.doesNotMatch(lines.join('\n'), /http[s]?:\/\/|credential|sensitive/);
 });
 
@@ -86,10 +90,43 @@ test('the first 429 ends the measurement and the shared pause blocks waiting req
   assert.equal(starts, 1);
   assert.equal(resumeAt, 3_600_400);
   assert.equal(outcome.rateLimited, true);
+  assert.equal(outcome.rateLimitMedium, 'api');
   assert.equal(outcome.phases[0].seconds, 0.4);
   assert.equal(outcome.phases[0].headerP95Ms, 400);
   assert.deepEqual(outcome.phases[0].statuses, { 429: 1 });
   assert.equal(outcome.phases[1].starts, 0);
+});
+
+test('the first 429 fixes the limiting medium while later responses still count by medium', async () => {
+  const image = Promise.withResolvers();
+  const video = Promise.withResolvers();
+  const lines = [];
+  let time = 0;
+  const probe = createArchiveRateProbe({
+    clock: () => time,
+    report: line => lines.push(line),
+    request(input) {
+      if (input.hostname === 'img.pr0.app') return image.promise;
+      if (input.hostname === 'vid.pr0.app') return video.promise;
+      return new Response(null, { status: 404 });
+    },
+  });
+  probe.start();
+  const imageReply = probe.request(new URL('https://img.pr0.app/image.png'));
+  const videoReply = probe.request(new URL('https://vid.pr0.app/video.webm'));
+  await probe.request(new URL('https://pr0.app/api/items'));
+  time = 700;
+  video.resolve(new Response(null, { status: 429 }));
+  await videoReply;
+  time = 900;
+  image.resolve(new Response(null, { status: 429 }));
+  await imageReply;
+  const summary = probe.finish();
+  assert.equal(summary.rateLimitMedium, 'videos');
+  assert.equal(summary.phases[0].seconds, 0.7);
+  assert.deepEqual(summary.phases[0].statuses, { 404: 1, 429: 2 });
+  assert.deepEqual(summary.phases[0].statusesByMedium, { api: { 404: 1 }, images: { 429: 1 }, videos: { 429: 1 }, other: {} });
+  assert.match(lines.join('\n'), /HTTP 429 in der Kategorie Videos/);
 });
 
 test('probe counts timeouts, canceled requests, failures and pending requests separately', async () => {
