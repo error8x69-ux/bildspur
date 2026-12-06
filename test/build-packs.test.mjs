@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { format, rowBytes } from '../site/fingerprint.mjs';
 import { transportName } from '../site/pack-transport.mjs';
 import { encodeVideoPack, sampleMs, videoFormat } from '../site/video-format.mjs';
@@ -28,6 +29,7 @@ test('media packs build independently and assemble without changing their transp
   mkdirSync(join(site, images), { recursive: true });
   mkdirSync(join(site, videos));
   cpSync(fileURLToPath(new URL('../tools/build.mjs', import.meta.url)), buildScript);
+  cpSync(fileURLToPath(new URL('../tools/compress-index-pack.mjs', import.meta.url)), join(dirname(buildScript), 'compress-index-pack.mjs'));
   for (const file of readdirSync(sourceSite)) {
     if (file.endsWith('.mjs')) cpSync(join(sourceSite, file), join(site, file));
   }
@@ -55,9 +57,25 @@ test('media packs build independently and assemble without changing their transp
   const clip = encodeVideoPack([{ id: 1, durationMs: frames * sampleMs, hashes }]);
   const videoFile = `v-${digest(clip)}.bin`;
 
-  writeManifest(images, { format, count: 0, packs: [] });
   writeManifest(videos, { format: videoFormat, sampleMs, count: 1, packs: [{ file: videoFile, count: 1, flags: 4, bytes: clip.byteLength }] });
   writeFileSync(join(site, videos, videoFile), clip);
+  const largeImages = [37, 85].map(value => new Uint8Array(100_000 * rowBytes).fill(value));
+  const largePacks = largeImages.map(bytes => ({ file: `p-${digest(bytes)}.bin`, count: 100_000, flags: 1 }));
+  writeManifest(images, { format, audience: 'shared', count: 200_000, packs: largePacks });
+  for (const [index, pack] of largePacks.entries()) writeFileSync(join(site, images, pack.file), largeImages[index]);
+  const parallel = build('--distributed');
+  assert.equal(parallel.status, 0, parallel.stderr);
+  if (availableParallelism() > 1) assert.match(parallel.stdout, /Komprimierungsworkern/);
+  const packedImages = JSON.parse(readFileSync(join(dist, images, 'manifest.json'))).packs;
+  assert.deepEqual(packedImages.map(pack => pack.file), largePacks.map(pack => pack.file));
+  for (const [index, pack] of packedImages.entries()) {
+    assert.deepEqual(readFileSync(join(dist, images, transportName(pack))), gzipSync(largeImages[index]));
+    rmSync(join(site, images, pack.file));
+  }
+  rmSync(join(dist, images), { recursive: true, force: true });
+  rmSync(join(dist, 'index.html'));
+
+  writeManifest(images, { format, count: 0, packs: [] });
   stage('--packs-only', 'videos');
   assert.equal(existsSync(join(dist, images)), false);
   assert.equal(existsSync(join(dist, 'index.html')), false);

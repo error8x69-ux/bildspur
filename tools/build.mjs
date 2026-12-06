@@ -1,12 +1,13 @@
 import { cpSync, lstatSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gzipSync } from 'node:zlib';
+import { Worker } from 'node:worker_threads';
 import { isPr0Flags, publicFlags } from '../site/pr0-flags.mjs';
 import { cropRowBytes, format, rowBytes } from '../site/fingerprint.mjs';
 import { validateVideoCatalog } from '../site/video-format.mjs';
 import { transportName, validGzipSize } from '../site/pack-transport.mjs';
-import { encodeVideoDelta } from '../site/video-delta.mjs';
+import { compressIndexPack } from './compress-index-pack.mjs';
 
 const project = fileURLToPath(new URL('..', import.meta.url));
 const site = resolve(project, 'site');
@@ -14,7 +15,7 @@ const output = resolve(project, 'dist');
 const args = process.argv.slice(2);
 const catalogs = {
   images: { directory: 'index-data', validate: validateImageCatalog, size: pack => pack.count * (pack.rowBytes ?? rowBytes) },
-  videos: { directory: 'video-index-data', validate: validateVideoCatalog, size: pack => pack.bytes, encodeDelta: encodeVideoDelta },
+  videos: { directory: 'video-index-data', validate: validateVideoCatalog, size: pack => pack.bytes, video: true },
 };
 const packOnly = args.length === 2 && args[0] === '--packs-only' && Object.hasOwn(catalogs, args[1]) ? catalogs[args[1]] : null;
 const prepared = args.length === 2 && args.includes('--distributed') && args.includes('--prepared');
@@ -53,7 +54,7 @@ function validateImageCatalog(manifest) {
   return manifest;
 }
 
-function readCatalog({ directory, validate, size, encodeDelta }) {
+function readCatalog({ directory, validate, size, video }) {
   const path = resolve(site, directory);
   const manifestPath = resolve(path, 'manifest.json');
   if (!lstatSync(path, { throwIfNoEntry: false })?.isDirectory() ||
@@ -65,7 +66,7 @@ function readCatalog({ directory, validate, size, encodeDelta }) {
   for (const pack of manifest.packs) {
     const rawSize = size(pack);
     if (pack.remote !== undefined || !validGzipSize(pack, rawSize) || (!prepared && pack.gzipBytes !== undefined) ||
-        (pack.delta !== undefined && (!encodeDelta || pack.delta !== true || pack.gzipBytes === undefined))) {
+        (pack.delta !== undefined && (!video || pack.delta !== true || pack.gzipBytes === undefined))) {
       throw new Error(`Ungültiger Transport für ${pack.file}.`);
     }
     const name = transportName(pack);
@@ -81,22 +82,44 @@ function readCatalog({ directory, validate, size, encodeDelta }) {
   return manifest;
 }
 
-function compressPacks(path, data, encodeDelta) {
-  for (const pack of data.packs) {
-    const rawPath = resolve(path, pack.file);
-    const source = readFileSync(rawPath);
-    let compressed = gzipSync(source);
-    const delta = encodeDelta && gzipSync(encodeDelta(source));
-    if (delta && delta.length < Math.min(source.length, compressed.length) * .98) {
-      pack.delta = true;
-      compressed = delta;
+function compressGroup(tasks) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL('./compress-index-pack.mjs', import.meta.url), { workerData: tasks });
+    let results;
+    worker.once('message', value => { results = value; });
+    worker.once('error', reject);
+    worker.once('exit', code => {
+      if (code === 0 && results?.length === tasks.length) resolve(results);
+      else reject(new Error('Ein Komprimierungsworker hat seine Indexpakete nicht fertiggestellt.'));
+    });
+  });
+}
+
+async function compressPacks(catalogGroups) {
+  const tasks = catalogGroups.flatMap(({ spec, data }) => data.packs.map(pack => ({
+    path: resolve(output, spec.directory), pack, video: Boolean(spec.video), bytes: spec.size(pack),
+  }))).map((task, index) => ({ ...task, index }));
+  const workers = Math.min(4, availableParallelism(), tasks.length);
+  let results;
+  if (workers < 2 || tasks.reduce((sum, task) => sum + task.bytes, 0) < 4 * 1024 ** 2) {
+    results = tasks.map(compressIndexPack);
+  } else {
+    const groups = Array.from({ length: workers }, () => ({ bytes: 0, tasks: [] }));
+    for (const task of tasks.toSorted((first, second) => second.bytes - first.bytes)) {
+      const group = groups.reduce((smallest, candidate) => candidate.bytes < smallest.bytes ? candidate : smallest);
+      group.tasks.push(task);
+      group.bytes += task.bytes;
     }
-    if (compressed.length >= source.length * .98) continue;
-    pack.gzipBytes = compressed.length;
-    writeFileSync(resolve(path, transportName(pack)), compressed);
-    rmSync(rawPath);
+    const completed = await Promise.allSettled(groups.map(group => compressGroup(group.tasks)));
+    const failure = completed.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+    results = completed.flatMap(result => result.value);
+    console.log(`Indexpakete mit ${workers} Komprimierungsworkern vorbereitet.`);
   }
-  writeFileSync(resolve(path, 'manifest.json'), `${JSON.stringify(data)}\n`);
+  for (const { index, transport } of results) Object.assign(tasks[index].pack, transport);
+  for (const { spec, data } of catalogGroups) {
+    writeFileSync(resolve(output, spec.directory, 'manifest.json'), `${JSON.stringify(data)}\n`);
+  }
 }
 
 assertOutput(output, resolve(project));
@@ -109,7 +132,7 @@ if (packOnly) {
   assertOutput(target, output);
   rmSync(target, { recursive: true, force: true });
   cpSync(source, target, { recursive: true });
-  compressPacks(target, manifest, packOnly.encodeDelta);
+  await compressPacks([{ spec: packOnly, data: manifest }]);
   console.log(`Indexpakete in dist/${packOnly.directory} vorbereitet.`);
 } else {
   assertPublicTree(site);
@@ -119,8 +142,7 @@ if (packOnly) {
   rmSync(output, { recursive: true, force: true });
   cpSync(site, output, { recursive: true });
   if (!prepared) {
-    compressPacks(resolve(output, catalogs.images.directory), imageManifest);
-    compressPacks(resolve(output, catalogs.videos.directory), videoManifest, encodeVideoDelta);
+    await compressPacks([{ spec: catalogs.images, data: imageManifest }, { spec: catalogs.videos, data: videoManifest }]);
   }
   const bytes = readdirSync(output, { recursive: true, withFileTypes: true })
     .filter(entry => entry.isFile())

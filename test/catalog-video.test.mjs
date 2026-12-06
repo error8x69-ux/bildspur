@@ -475,6 +475,93 @@ test('archival video claims reuse fresh listings while serving retries and uncac
   } finally { db.close(); }
 });
 
+test('twelve public video workers share one archival lookup for a dense region', async () => {
+  const db = openCatalog(':memory:', { shared: true });
+  const items = Array.from({ length: 12 }, (_, index) => post(101 + index, 1, 'mp4'));
+  const privateItem = post(150, 2, 'mp4');
+  const requested = [];
+  const access = createPublicAccess(async (url, options) => {
+    assert.equal(new Headers(options.headers).has('cookie'), false);
+    if (url.pathname === '/api/items/get') {
+      assert.equal(url.searchParams.get('flags'), '1');
+      assert.equal(url.searchParams.get('older'), '201');
+      assert.equal(url.searchParams.has('id'), false);
+      requested.push('batch');
+      await nextTurn();
+      return Response.json({ items: [privateItem, ...items] });
+    }
+    assert.ok(items.some(item => url.pathname === `/${item.image}`));
+    requested.push(url.pathname);
+    return new Response(Uint8Array.of(1));
+  });
+  try {
+    const insert = db.prepare('INSERT INTO video_jobs(id,flags) VALUES (?,?)');
+    for (const { id, flags } of [...items, privateItem]) insert.run(id, flags);
+    await drainVideoQueue(db, { access, delay: 0, preferMetadata: true, workers: 12, videoDecode: async () => sample });
+    assert.equal(requested.length, 13);
+    assert.equal(new Set(requested).size, 13);
+    assert.equal(requested.filter(request => request === 'batch').length, 1);
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM videos').get().count, 12);
+    const jobs = db.prepare('SELECT id, attempts FROM video_jobs').all();
+    assert.deepEqual(jobs.map(({ id, attempts }) => [id, attempts]), [[privateItem.id, 0]]);
+    assert.ok(!JSON.stringify(db.prepare('SELECT value FROM state').all()).includes(items[0].image));
+  } finally { db.close(); }
+});
+
+test('incomplete batch falls back once and preserves adjacent exact-response metadata', async () => {
+  const db = openCatalog(':memory:', { shared: true });
+  const items = Array.from({ length: 12 }, (_, index) => post(101 + index, 1, 'mp4'));
+  const lookups = [];
+  const access = {
+    async feed(url) {
+      const id = url.searchParams.get('id');
+      lookups.push(id ?? `older:${url.searchParams.get('older')}`);
+      return Response.json({ items: id ? items.slice(0, 2) : items.slice(2) });
+    },
+    async image() { return new Response(Uint8Array.of(1)); },
+  };
+  try {
+    const insert = db.prepare('INSERT INTO video_jobs(id,flags) VALUES (?,1)');
+    for (const { id } of items) insert.run(id);
+    await drainVideoQueue(db, { access, delay: 0, preferMetadata: true, workers: 1, videoDecode: async () => sample });
+    assert.deepEqual(lookups, ['older:201', '101']);
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM videos').get().count, 12);
+  } finally { db.close(); }
+});
+
+test('one batch Retry-After pauses all joined jobs without marking undispatched attempts', async () => {
+  const db = openCatalog(':memory:', { shared: true });
+  let now = Date.now();
+  let throttled = true;
+  const lookups = [];
+  const access = createPublicAccess(async (url, options) => {
+    assert.equal(new Headers(options.headers).has('cookie'), false);
+    if (url.pathname === '/api/items/get') {
+      const id = url.searchParams.get('id');
+      lookups.push(id ?? `older:${url.searchParams.get('older')}`);
+      if (throttled) return new Response(null, { status: 429, headers: { 'Retry-After': '37' } });
+      return Response.json({ items: [post(Number(id), 1, 'mp4')] });
+    }
+    return new Response(Uint8Array.of(1));
+  });
+  try {
+    const insert = db.prepare('INSERT INTO video_jobs(id,flags) VALUES (?,1)');
+    for (let id = 101; id <= 112; id++) insert.run(id);
+    const options = { access, delay: 0, now: () => now, preferMetadata: true, videoDecode: async () => sample };
+    await drainVideoQueue(db, { ...options, workers: 12 });
+    const resumeAt = now + 37_000;
+    assert.deepEqual(lookups, ['older:201']);
+    assert.deepEqual(await drainVideoJob(db, options), { paused: true, resumeAt });
+    assert.equal(db.prepare('SELECT SUM(attempts) AS attempts FROM video_jobs').get().attempts, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM video_jobs').get().count, 12);
+
+    throttled = false;
+    now = resumeAt + 1;
+    assert.deepEqual(await drainVideoJob(db, options), { id: 101, indexed: true });
+    assert.deepEqual(lookups, ['older:201', '101']);
+  } finally { db.close(); }
+});
+
 test('an expired video listing uses current metadata and honors media Retry-After', async () => {
   const db = openCatalog(':memory:', { shared: true });
   const items = [post(215, 1, 'mp4'), post(214, 2, 'webm')];

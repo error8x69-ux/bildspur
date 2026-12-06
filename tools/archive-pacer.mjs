@@ -46,9 +46,11 @@ export function createArchiveFetch({
       }
 
       stopListening();
-      lastStart = clock();
-      // Only request starts are serialized. The next slot does not wait for this response.
-      Promise.resolve(start()).then(response => {
+      let dispatched;
+      try { dispatched = start(); }
+      finally { lastStart = clock(); }
+      // Measure from after synchronous network setup without waiting for the response.
+      Promise.resolve(dispatched).then(response => {
         if (response.status === 429) onRateLimit(response.headers.get('retry-after'));
         return response;
       }).then(resolve, reject);

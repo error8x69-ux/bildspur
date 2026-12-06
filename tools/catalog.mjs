@@ -838,22 +838,26 @@ const videoMetadataSession = Symbol('videoMetadataSession');
 const videoMetadataLimit = 1024;
 const videoMetadataLifetime = 5 * minute;
 const cachedVideoBurst = 3;
+const videoBatchWidth = 100;
+const videoBatchMinimum = 4;
 
 function getVideoActivity(db) {
   let activity = videoActivity.get(db);
   if (!activity) {
-    activity = { ids: new Set(), metadata: new Map(), requestAfter: 0, cachedStreak: 0, retryTurn: true };
+    activity = { ids: new Set(), metadata: new Map(), batches: new WeakMap(), requestAfter: 0, cachedStreak: 0, retryTurn: true,
+      batchReplies: 0, exactReplies: 0 };
     videoActivity.set(db, activity);
   }
   return activity;
 }
 
-function rememberVideoPosts(db, access, items, now) {
+function rememberVideoPosts(db, access, items, now, skipId) {
   const { metadata } = getVideoActivity(db);
   const session = access[videoMetadataSession] ?? access;
   const pending = db.prepare('SELECT 1 FROM video_jobs WHERE id = ? AND unavailable = 0');
   for (const item of items) {
-    if (!isId(item.id) || !isPr0Flags(item.flags) || (access.publicOnly && item.flags !== publicFlags) || !pending.get(item.id)) continue;
+    if (!isId(item?.id) || item.id === skipId || !isPr0Flags(item.flags) || (access.publicOnly && item.flags !== publicFlags) ||
+        !pending.get(item.id)) continue;
     const paths = mediaPaths(item);
     if (!paths.length || paths.length > 16 || paths.some(path => path.length > 256)) continue;
     // Delivery paths belong only to the current process and authenticated session.
@@ -1031,12 +1035,68 @@ export async function discoverVideoPage(db, { access, refresh = false, deadline,
   return { done, queued };
 }
 
-async function readVideoPost(id, access, deadline, delay) {
+function hydrateVideoBatch(db, id, { access, deadline, delay }, now) {
+  const upper = Math.ceil(id / videoBatchWidth) * videoBatchWidth;
+  if (!isId(upper + 1)) return;
+  const lower = upper - videoBatchWidth + 1;
+  const activity = getVideoActivity(db);
+  const { batches, metadata } = activity;
+  const session = access[videoMetadataSession] ?? access;
+  let groups = batches.get(session);
+  if (!groups) {
+    groups = new Map();
+    batches.set(session, groups);
+  }
+  if (groups.has(upper)) return groups.get(upper);
+
+  const scope = access.publicOnly ? `AND flags = ${publicFlags}` : '';
+  const time = now();
+  const jobs = db.prepare(`SELECT id FROM video_jobs WHERE id BETWEEN ? AND ?
+    AND unavailable = 0 AND next_attempt_ms <= ? ${scope}`).iterate(lower, upper, time);
+  let due = 0;
+  for (const job of jobs) {
+    const entry = metadata.get(job.id);
+    if (entry?.session === session && entry.expiresAt > time) continue;
+    if (++due === videoBatchMinimum) break;
+  }
+  if (due < videoBatchMinimum) return;
+
+  // A bounded archive page can restore the paths for several due jobs without storing them in SQLite.
+  const pending = load().finally(() => groups.set(upper, undefined));
+  groups.set(upper, pending);
+  return pending;
+
+  async function load() {
+    try {
+      await wait(delay, undefined, { signal: deadline });
+      const url = new URL(source);
+      url.searchParams.set('flags', access.publicOnly ? publicFlags : allFlags);
+      url.searchParams.set('older', upper + 1);
+      const response = await access.feed(url, deadline);
+      activity.batchReplies++;
+      if (!response.ok) {
+        const pause = pauseVideoWorker(db, await responseFailure(response), now());
+        if (pause) throw new VideoImportPaused(pause.resumeAt);
+        return;
+      }
+      const feed = await response.json();
+      if (!Array.isArray(feed.items) || feed.error || feed.limitedSearch) return;
+      rememberVideoPosts(db, access, feed.items.filter(item => isId(item?.id) && item.id >= lower && item.id <= upper), now());
+    } catch (error) {
+      deadline?.throwIfAborted();
+      if (isVideoImportPause(error)) throw error;
+      // An optional batch may fail or omit a post. The individual lookup still handles that job.
+    }
+  }
+}
+
+async function readVideoPost(db, id, { access, deadline, delay, preferMetadata }, now) {
   await wait(delay, undefined, { signal: deadline });
   const url = new URL(source);
   url.searchParams.set('flags', access.publicOnly ? publicFlags : allFlags);
   url.searchParams.set('id', id);
   const response = await access.feed(url, deadline);
+  if (preferMetadata) getVideoActivity(db).exactReplies++;
   if (!response.ok) {
     const failure = await responseFailure(response);
     if (access.publicOnly && failure.reason === 'missing') throw new SourceFailure('http');
@@ -1044,6 +1104,7 @@ async function readVideoPost(id, access, deadline, delay) {
   }
   const feed = await response.json();
   if (!Array.isArray(feed.items) || feed.error || feed.limitedSearch) throw new SourceFailure('http');
+  if (preferMetadata) rememberVideoPosts(db, access, feed.items, now(), id);
   const item = feed.items.find(item => item?.id === id);
   if (!item) throw new SourceFailure(access.publicOnly ? 'http' : 'missing');
   if (!isPr0Flags(item.flags) || (access.publicOnly && item.flags !== publicFlags)) throw new SourceFailure('http');
@@ -1079,20 +1140,27 @@ async function importVideoMedia({ flags, paths }, { access, videoDecode, deadlin
   throw failure;
 }
 
-async function importVideo(job, options) {
-  const { access, cached, deadline, delay } = options;
+async function importVideo(db, job, options, now) {
+  const { access, deadline, delay, preferMetadata } = options;
+  const activity = getVideoActivity(db);
+  let cached = takeVideoMetadata(activity, access, job.id, now());
+  if (!cached && preferMetadata) {
+    await hydrateVideoBatch(db, job.id, options, now);
+    cached = takeVideoMetadata(activity, access, job.id, now());
+  }
+  const readPost = () => readVideoPost(db, job.id, options, now);
   if (cached) {
     try { return await importVideoMedia(cached, options); }
     catch (error) {
       deadline?.throwIfAborted();
       if (isVideoImportPause(error) || error?.reason === 'rate-limit') throw error;
-      const fresh = await readVideoPost(job.id, access, deadline, delay);
+      const fresh = await readPost();
       if (fresh.flags === cached.flags && fresh.paths.length === cached.paths.length &&
           fresh.paths.every(path => cached.paths.includes(path))) throw error;
       return importVideoMedia(fresh, options);
     }
   }
-  return importVideoMedia(await readVideoPost(job.id, access, deadline, delay), options);
+  return importVideoMedia(await readPost(), options);
 }
 
 export async function drainVideoJob(db, { access, videoDecode = sampleVideo, deadline, delay = 250, now = Date.now, preferMetadata = false } = {}) {
@@ -1105,9 +1173,8 @@ export async function drainVideoJob(db, { access, videoDecode = sampleVideo, dea
   if (!job) return { idle: true };
   activity.ids.add(job.id);
   try {
-    const cached = takeVideoMetadata(activity, access, job.id, now());
     const pacedAccess = pacedVideoAccess(db, activity, access, delay, now);
-    return await finishVideoJob(db, job, { access: pacedAccess, cached, videoDecode, deadline, delay }, now);
+    return await finishVideoJob(db, job, { access: pacedAccess, videoDecode, deadline, delay, preferMetadata }, now);
   } finally {
     activity.ids.delete(job.id);
   }
@@ -1118,7 +1185,7 @@ async function finishVideoJob(db, job, options, now) {
   let video;
   let failure;
   try {
-    video = await importVideo(job, options);
+    video = await importVideo(db, job, options, now);
     deadline?.throwIfAborted();
   } catch (error) {
     if (isVideoImportPause(error)) return { paused: true, resumeAt: error.resumeAt };
@@ -1698,6 +1765,8 @@ export async function runArchiveImport(db, {
 
 async function runArchiveCrawlers(db, { access, decode, videoDecode, deadline, pages, seconds, videoPages, archiveWorkers, report }) {
   const scope = archiveScope(access);
+  const activity = getVideoActivity(db);
+  const { batchReplies, exactReplies } = activity;
   const videoJobs = new EventTarget();
   let queuedByArchive = 0;
   const onQueuedVideos = count => {
@@ -1744,6 +1813,7 @@ async function runArchiveCrawlers(db, { access, decode, videoDecode, deadline, p
     report(`::warning::${names[index]} unterbrochen. ${outcome.reason.message}`);
   }
   if (queuedByArchive) report(`${queuedByArchive} Videos direkt aus den Archivseiten vorgemerkt.`);
+  report(`Antworten für Videometadaten: ${activity.batchReplies - batchReplies} Sammelabfragen, ${activity.exactReplies - exactReplies} Einzelabfragen.`);
 }
 
 async function main() {

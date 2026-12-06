@@ -145,6 +145,29 @@ test('network setup runs only when a queued request is admitted', async () => {
   assert.ok(direct instanceof Response);
 });
 
+test('slow network setup cannot shorten the interval between actual request starts', async () => {
+  const starts = [];
+  let time = 0;
+  const paced = createArchiveFetch({
+    request() {
+      starts.push(time);
+      return new Response();
+    },
+    intervalMs: 500,
+    getResumeAt: () => 0,
+    onRateLimit: assert.fail,
+    clock: () => time,
+    sleep: async ms => { time += ms; },
+  });
+
+  await atArchiveDispatch(paced, undefined, request => {
+    time += 60;
+    return request('cold');
+  });
+  await paced('warm');
+  assert.deepEqual(starts, [60, 560]);
+});
+
 test('many crawlers share the same request interval and archive signal', async () => {
   const { signal } = new AbortController();
   const starts = [];
