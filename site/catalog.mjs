@@ -1,3 +1,4 @@
+import { validArchiveFrontier } from './coverage.mjs';
 import { cropRowBytes, format, rowBytes } from './fingerprint.mjs';
 import { categoryBits, isPr0Flags, matchesCategories, publicFlags } from './pr0-flags.mjs';
 import { fetchIndexPack, packTransportUrl, readIndexBytes, validGzipSize, validPackRemote } from './pack-transport.mjs';
@@ -62,7 +63,8 @@ export async function loadManifest() {
   if (!response.ok) throw new Error(`Index nicht erreichbar (HTTP ${response.status}).`);
   const manifest = await response.json();
   const shared = isSharedCatalog(manifest);
-  if (manifest?.format !== format || !Array.isArray(manifest.packs) || manifest.packs.length > (shared ? 4096 : 1200) ||
+  if (manifest?.format !== format || !validArchiveFrontier(manifest.coverage) ||
+      !Array.isArray(manifest.packs) || manifest.packs.length > (shared ? 4096 : 1200) ||
       !manifest.packs.every(pack => packName.test(pack?.file) &&
         (packStride(pack) === rowBytes || (shared && packStride(pack) === cropRowBytes)) &&
         Number.isInteger(pack.count) && pack.count > 0 && pack.count <= (packStride(pack) === cropRowBytes ? 50000 : 250000) &&

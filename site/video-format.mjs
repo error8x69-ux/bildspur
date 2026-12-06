@@ -1,3 +1,4 @@
+import { validArchiveFrontier } from './coverage.mjs';
 import { fingerprint } from './fingerprint.mjs';
 import { isPr0Flags } from './pr0-flags.mjs';
 import { fetchIndexPack, packTransportUrl, readIndexBytes, validGzipSize, validPackRemote } from './pack-transport.mjs';
@@ -63,7 +64,8 @@ function validVideoTransport(pack) {
 }
 
 export function validateVideoCatalog(data) {
-  if (data?.format !== videoFormat || data.sampleMs !== sampleMs || !Array.isArray(data.packs) || data.packs.length > 4096 ||
+  if (data?.format !== videoFormat || data.sampleMs !== sampleMs || !validArchiveFrontier(data.coverage) ||
+      !Array.isArray(data.packs) || data.packs.length > 4096 ||
       !data.packs.every(pack => packName.test(pack?.file) && isPr0Flags(pack.flags) && Number.isInteger(pack.count) &&
         pack.count > 0 && Number.isInteger(pack.bytes) && pack.bytes >= pack.count * (recordBytes + frameBytes) &&
         pack.bytes <= maxVideoPackBytes && validVideoTransport(pack)) ||

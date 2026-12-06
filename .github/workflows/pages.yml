@@ -4,13 +4,13 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: '17,47 * * * *'
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
     inputs:
       history_pages:
         description: Seiten für den historischen Import (0–100)
         type: number
-        default: 24
+        default: 100
       video_seconds:
         description: Zeitbudget für den parallelen Archivimport in Sekunden (1-2200)
         type: number

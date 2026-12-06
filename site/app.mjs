@@ -1,4 +1,5 @@
 import { isSharedCatalog, loadManifest, packByteLength, packsForPost, pr0PostId, prunePackCache } from './catalog.mjs';
+import { archiveCoverageStatus } from './coverage.mjs';
 import { categories, categoryBits } from './pr0-flags.mjs';
 import { findVideoByPostId, loadVideoCatalog } from './video-format.mjs';
 import { downloadVideo, isVideoFile, isVideoUrl, videoQuery, videoSamplePlan } from './video-input.mjs';
@@ -50,14 +51,13 @@ function describeIndex() {
   }
   const media = video ? 'Videos' : isSharedCatalog(index) ? 'Bilder' : 'SFW-Bilder';
   indexStatusText.textContent = index.count ? `${amount.format(index.count)} ${media} im Index` : `${name} ist leer`;
-  const notes = [];
-  if (index.coverage?.historyComplete === false) notes.push('Historischer Index im Aufbau');
+  const { notes, showIndexedDates } = archiveCoverageStatus(index.coverage);
   if (video) {
     const { pendingVideos, unavailableVideos } = index.coverage ?? {};
     if (pendingVideos > 0) notes.push(`${amount.format(pendingVideos)} ausstehend`);
     if (unavailableVideos > 0) notes.push(`${amount.format(unavailableVideos)} an der Quelle nicht abrufbar`);
   }
-  if ([index.indexedOldestAt, index.indexedNewestAt].every(value => value && Number.isFinite(Date.parse(value)))) {
+  if (showIndexedDates && [index.indexedOldestAt, index.indexedNewestAt].every(value => value && Number.isFinite(Date.parse(value)))) {
     const oldest = calendar.format(new Date(index.indexedOldestAt));
     const newest = calendar.format(new Date(index.indexedNewestAt));
     notes.push(oldest === newest ? `Uploads vom ${oldest}` : `Uploads ${oldest} bis ${newest}`);

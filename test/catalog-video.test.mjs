@@ -114,7 +114,7 @@ test('video rate limiting preserves image progress and resumes the shared queue 
   } finally { db.close(); }
 });
 
-test('parallel video draining decodes two distinct jobs at a time and commits each once', { timeout: 2000 }, async () => {
+test('four video workers decode distinct jobs and commit each once', { timeout: 2000 }, async () => {
   const db = openCatalog(':memory:', { shared: true });
   const items = [post(215, 1, 'mp4'), post(214, 2, 'webm'), post(213, 4, 'mp4'), post(212, 8, 'webm')];
   const lookedUp = [];
@@ -132,19 +132,19 @@ test('parallel video draining decodes two distinct jobs at a time and commits ea
   };
   try {
     await discoverVideoPage(db, { access, delay: 0 });
-    await drainVideoQueue(db, { access, delay: 0, async videoDecode(reply) {
+    await drainVideoQueue(db, { access, delay: 0, workers: 4, async videoDecode(reply) {
       const id = Number(await reply.text());
       assert.equal(active.has(id), false);
       active.add(id);
       peak = Math.max(peak, active.size);
-      if (active.size === 2) overlap.resolve();
+      if (active.size === 4) overlap.resolve();
       await overlap.promise;
       active.delete(id);
       return sample;
     }, onResult(result) {
       if (result.indexed) resultIds.push(result.id);
     } });
-    assert.equal(peak, 2);
+    assert.equal(peak, 4);
     assert.deepEqual(lookedUp, [215, 214, 213, 212]);
     assert.deepEqual(resultIds.toSorted((a, b) => b - a), lookedUp);
     assert.equal(db.prepare('SELECT COUNT(*) AS count FROM videos').get().count, 4);

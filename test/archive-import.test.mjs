@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { openCatalog, runArchiveImport, verifyCatalog } from '../tools/catalog.mjs';
+import { exportSharedCatalog, openCatalog, runArchiveImport } from '../tools/catalog.mjs';
 
-test('one verified archive session starts both image and video crawlers', { timeout: 8000 }, async () => {
+test('one verified session starts both archive ends and video discovery together', { timeout: 8000 }, async () => {
   const db = openCatalog(':memory:', { shared: true });
   try {
-    const item = { id: 101, image: '2026/12/06/example.jpg', flags: 1, created: 1 };
+    const item = { id: 101, image: '2026/12/06/new.jpg', flags: 1, created: 101 };
+    const oldItems = [1, 4].map(id => ({ ...item, id, image: `2007/01/01/old-${id}.jpg`, created: id }));
     const media = Buffer.from([8, 3, 5]);
     const both = Promise.withResolvers();
     const verification = [];
     let feeds = 0;
+    let ascendingFeeds = 0;
     await runArchiveImport(db, {
       session: 'archive-test', pages: 1, videoPages: 1, seconds: 5, report() {},
       decode(bytes) {
@@ -26,23 +31,87 @@ test('one verified archive session starts both image and video crawlers', { time
             verification.push('categories');
             return Response.json({ excludedFlags: [] });
           case '/api/items/get':
-            if (++feeds === 2) both.resolve();
+            if (url.searchParams.get('older') === '4') return Response.json({ items: [oldItems[0]], atEnd: true });
+            if (++feeds === 3) both.resolve();
             await Promise.race([both.promise, new Promise((_, reject) => {
               signal.addEventListener('abort', () => reject(signal.reason), { once: true });
             })]);
-            return Response.json({ items: [item], atEnd: true });
+            if (url.searchParams.get('newer') === '0') {
+              ascendingFeeds++;
+              return Response.json({ items: oldItems, atStart: false });
+            }
+            return Response.json({ items: [item], atEnd: false });
           default:
-            assert.equal(url.href, 'https://img.pr0.app/2026/12/06/example.jpg');
+            assert.equal(url.host, 'img.pr0.app');
+            assert.ok([item, ...oldItems].some(post => url.pathname === `/${post.image}`));
             return new Response(media);
         }
       },
     });
 
     assert.deepEqual(verification, ['age', 'categories']);
-    assert.equal(feeds, 2);
-    assert.equal(db.prepare('SELECT id FROM features').get()?.id, item.id);
+    assert.equal(feeds, 3);
+    assert.equal(ascendingFeeds, 1);
+    assert.deepEqual(db.prepare('SELECT id FROM features ORDER BY id').all().map(row => row.id), [1, 4, item.id]);
     const progress = Object.fromEntries(db.prepare('SELECT name, value FROM state').all().map(row => [row.name, JSON.parse(row.value)]));
-    assert.equal(progress.scan.historyDone, true);
-    assert.equal(progress.video_feed.historyDone, true);
+    assert.equal(progress.scan.oldest, item.id);
+    assert.equal(progress.scan_from_oldest.newest, 4);
+    assert.equal(progress.video_feed.oldest, item.id);
   } finally { db.close(); }
+});
+
+test('eight sections cover sparse archive IDs exactly once and only then declare coverage complete', { timeout: 24000 }, async () => {
+  const db = openCatalog(':memory:', { shared: true });
+  const out = mkdtempSync(join(tmpdir(), 'bildspur-sections-'));
+  const items = [1, 1000, 1001, 2000, 2001, 3000, 3001, 4000, 4001, 5000,
+    5001, 6000, 6001, 7000, 7001, 7500, 8001, 10000].map(id => ({
+    id, image: `2016/01/01/archive-${id}.jpg`, flags: 1, created: id,
+  }));
+  const downloads = [];
+  const starts = [];
+  const feed = { newest: 10000, oldest: 8001 };
+  db.prepare('INSERT INTO state(name, value) VALUES (?,?)').run('scan', JSON.stringify(feed));
+  try {
+    await runArchiveImport(db, {
+      session: 'archive-test', pages: 1, videoPages: 0, seconds: 18, report() {},
+      decode: () => ({ data: Buffer.from([12, 31, 99, 255]), info: { width: 1, height: 1 } }),
+      async request(value) {
+        const url = new URL(value);
+        if (url.pathname === '/api/user/ageVerified') return Response.json({ verified: true });
+        if (url.pathname === '/api/user/getExcludedFlags') return Response.json({ excludedFlags: [] });
+        if (url.pathname !== '/api/items/get') {
+          downloads.push(Number(/archive-(\d+)\.jpg$/.exec(url.pathname)?.[1]));
+          return new Response(Uint8Array.of(1));
+        }
+        if (url.searchParams.has('newer')) {
+          const cursor = Number(url.searchParams.get('newer'));
+          starts.push(cursor);
+          const eligible = items.filter(item => item.id > cursor);
+          return Response.json({ items: eligible.slice(0, 3), atStart: eligible.length <= 3 });
+        }
+        const cursor = Number(url.searchParams.get('older') ?? Infinity);
+        const eligible = items.filter(item => item.id < cursor).reverse();
+        return Response.json({ items: eligible.slice(0, 3), atEnd: eligible.length <= 3 });
+      },
+    });
+    assert.deepEqual(starts.sort((a, b) => a - b), [0, 1000, 2000, 3000, 4000, 5000, 6000]);
+    const expected = items.filter(item => item.id < 8001).map(item => item.id);
+    assert.deepEqual(downloads.sort((a, b) => a - b), expected);
+    assert.deepEqual(db.prepare('SELECT id FROM features ORDER BY id').all().map(row => row.id), expected);
+    const complete = exportSharedCatalog(db, out).coverage;
+    assert.equal(complete.historyComplete, true);
+    assert.equal(complete.oldestId, 7001);
+    assert.equal(complete.oldestFirstThroughId, 7000);
+
+    // Losing an earlier checkpoint must not join the finished sections behind it.
+    db.prepare('DELETE FROM state WHERE name = ?').run('scan_section_2');
+    const partial = exportSharedCatalog(db, out).coverage;
+    assert.equal(partial.historyComplete, false);
+    assert.equal(partial.oldestFirstThroughId, 2000);
+    assert.equal(partial.activeArchiveSections, 1);
+  } finally {
+    db.close();
+    assert.ok(out.startsWith(join(tmpdir(), 'bildspur-sections-')));
+    rmSync(out, { recursive: true, force: true });
+  }
 });

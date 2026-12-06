@@ -2,7 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { availableCategories, loadManifest, loadPack, packByteLength, packsForPost, pr0PostId, selectPacks } from '../site/catalog.mjs';
+import { archiveCoverageStatus } from '../site/coverage.mjs';
 import { cropRowBytes, encodeRows, fingerprint, format, rankRows, rowBytes } from '../site/fingerprint.mjs';
+import { sampleMs, validateVideoCatalog, videoFormat } from '../site/video-format.mjs';
 
 const rgba = Uint8Array.of(0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255);
 const hash = fingerprint(rgba, 2, 2);
@@ -71,6 +73,52 @@ test('only shared manifests can carry extended rows and the extended count is bo
   await assert.rejects(loadManifest(), /unbekanntes Format/);
   await assert.rejects(loadManifest(), /unbekanntes Format/);
   assert.deepEqual(await loadManifest(), shared);
+});
+
+test('both manifests accept an optional committed oldest-first frontier, including after the cursors meet', async t => {
+  const image = { format, audience: 'shared', packs: [], count: 0 };
+  const video = { format: videoFormat, sampleMs, audience: 'shared', packs: [], count: 0 };
+  const legacy = { historyComplete: false, oldestId: 90 };
+  const partial = { ...legacy, oldestFirstThroughId: 10 };
+  const coverages = [undefined, legacy, { ...legacy, oldestFirstThroughId: null }, partial,
+    { ...partial, historyComplete: true, oldestFirstThroughId: 90 },
+    { ...partial, historyComplete: true, oldestFirstThroughId: 91 }];
+  const invalid = [0, -1, 0x100000000, 1.5, '10'];
+  const responses = [...coverages, ...invalid.map(oldestFirstThroughId => ({ ...legacy, oldestFirstThroughId }))];
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ ...image, coverage: responses.shift() }));
+  for (const coverage of coverages) {
+    assert.equal((await loadManifest()).coverage?.oldestFirstThroughId, coverage?.oldestFirstThroughId);
+    assert.deepEqual(validateVideoCatalog({ ...video, coverage }).coverage, coverage);
+  }
+  for (const oldestFirstThroughId of invalid) {
+    await assert.rejects(loadManifest(), /unbekanntes Format/);
+    assert.throws(() => validateVideoCatalog({ ...video, coverage: { ...legacy, oldestFirstThroughId } }), /ungültiges Format/);
+  }
+});
+
+test('two unfinished archive cursors hide a date span that would imply continuous index coverage', () => {
+  const coverage = { historyComplete: false, oldestFirstThroughId: 10, oldestId: 90 };
+  assert.deepEqual(archiveCoverageStatus(coverage), {
+    notes: ['Historischer Index im Aufbau', 'Alt nach neu bis #10 geprüft', 'Neu nach alt bis #90 geprüft'],
+    showIndexedDates: false,
+  });
+  assert.deepEqual(archiveCoverageStatus({ ...coverage, oldestFirstThroughId: null }), {
+    notes: ['Historischer Index im Aufbau'], showIndexedDates: true,
+  });
+  assert.deepEqual(archiveCoverageStatus({ ...coverage, historyComplete: true, oldestFirstThroughId: 90 }), {
+    notes: [], showIndexedDates: true,
+  });
+});
+
+test('planned interior archive sections hide overall dates even before the oldest-first cursor exists', () => {
+  const coverage = { historyComplete: false, oldestId: 90, activeArchiveSections: 7 };
+  assert.deepEqual(archiveCoverageStatus(coverage), {
+    notes: ['Historischer Index im Aufbau', 'Weitere Archivabschnitte im Aufbau'],
+    showIndexedDates: false,
+  });
+  assert.deepEqual(archiveCoverageStatus({ ...coverage, historyComplete: true }), {
+    notes: [], showIndexedDates: true,
+  });
 });
 
 test('pr0 links are resolved only against relevant index ranges', () => {

@@ -26,6 +26,7 @@ const personalSchema = 2;
 const sharedSchema = 3;
 const packSize = 125000;
 const sharedPackSize = 50000;
+const archiveSectionCount = 8;
 const cropBlobBytes = cropRowBytes - rowBytes;
 const cropWordCount = cropBlobBytes / Uint32Array.BYTES_PER_ELEMENT;
 const imagePath = /^\d{4}\/\d{2}\/\d{2}\/[A-Za-z0-9_-]+\.(?:jpe?g|png|webp|avif|bmp)$/i;
@@ -384,7 +385,7 @@ async function readImageRows(db, images, { startImage, lanes, deadline, now, ...
   await Promise.all(Array.from({ length: Math.min(lanes, images.length) }, lane));
   if (failure !== undefined) throw failure;
   deadline?.throwIfAborted();
-  return rows.filter(Boolean);
+  return rows;
 }
 
 function imageMode(db, access) {
@@ -395,12 +396,12 @@ function imageMode(db, access) {
   return { shared, categorized };
 }
 
-async function listImagePage(db, { cursor, newest, request, deadline, categorized, access, now }) {
+async function readImageFeed(db, { request, deadline, categorized, access, now }, parameter, cursor) {
   checkImagePause(db, now());
   deadline?.throwIfAborted();
   const url = new URL(source);
   url.searchParams.set('flags', categorized ? allFlags : publicFlags);
-  if (cursor) url.searchParams.set('older', cursor);
+  if (parameter) url.searchParams.set(parameter, cursor);
   const response = categorized ? await access.feed(url, deadline) : await get(url, request, deadline, 'application/json');
   if (!response.ok) {
     if (response.status === 429) pauseImageWorker(db, response.headers.get('retry-after'), now());
@@ -409,14 +410,45 @@ async function listImagePage(db, { cursor, newest, request, deadline, categorize
   }
   const feed = await response.json();
   if (!Array.isArray(feed.items) || feed.error || feed.limitedSearch) throw new Error('Die pr0gramm-API liefert keine vollständige Seite.');
-  const listed = feed.items.filter(item => isId(item?.id));
-  if (listed.length !== feed.items.length) throw new Error('Die pr0gramm-API liefert ungültige Post-IDs.');
-  const items = listed.filter(item => !cursor || item.id < cursor);
+  if (feed.items.some(item => !isId(item?.id))) throw new Error('Die pr0gramm-API liefert ungültige Post-IDs.');
+  return feed;
+}
+
+async function listImagePage(db, { cursor, newest, ...options }) {
+  const feed = await readImageFeed(db, options, cursor ? 'older' : undefined, cursor);
+  const items = feed.items.filter(item => !cursor || item.id < cursor);
   const atEnd = feed.atEnd === true;
   if (!items.length && (!atEnd || (!cursor && !newest))) throw new Error('Die API-Seite bewegt den Import nicht weiter.');
   const oldest = items.length ? Math.min(...items.map(item => item.id)) : cursor;
   const top = items.length ? Math.max(...items.map(item => item.id)) : 0;
   return { items, oldest, top, atEnd };
+}
+
+async function listAscendingImagePage(db, cursor, options) {
+  const feed = await readImageFeed(db, options, 'newer', cursor);
+  const listed = feed.items;
+  const atStart = feed.atStart === true;
+  if (listed.some(item => item.id < cursor) || new Set(listed.map(item => item.id)).size !== listed.length ||
+      (feed.atStart !== undefined && typeof feed.atStart !== 'boolean')) {
+    throw new Error('Die pr0gramm-API liefert eine ungültige aufsteigende Archivseite.');
+  }
+  const items = listed.filter(item => item.id > cursor);
+  if (!items.length) {
+    if (!atStart || !cursor) throw new Error('Der aufsteigende Archivcursor bewegt sich nicht weiter.');
+    return { items, oldest: cursor, top: cursor, atStart };
+  }
+  const oldest = Math.min(...items.map(item => item.id));
+  const top = Math.max(...items.map(item => item.id));
+  // Verify the same interval from the documented older edge before committing any new coverage.
+  const preceding = await readImageFeed(db, options, 'older', top);
+  const verified = preceding.items.filter(item => item.id > cursor && item.id < top).map(item => item.id);
+  const expected = new Set(items.filter(item => item.id < top).map(item => item.id));
+  if (preceding.items.some(item => item.id > top) ||
+      (!preceding.items.some(item => item.id <= cursor) && preceding.atEnd !== true) ||
+      verified.length !== expected.size || new Set(verified).size !== verified.length || verified.some(id => !expected.has(id))) {
+    throw new Error('Die pr0gramm-API bestätigt die lückenlose aufsteigende Archivseite nicht.');
+  }
+  return { items, oldest, top, atStart };
 }
 
 async function prepareImagePage(db, items, { shared, categorized, floor = 0, ...options }) {
@@ -432,12 +464,31 @@ async function prepareImagePage(db, items, { shared, categorized, floor = 0, ...
     }
     if (imagePath.test(item.image) && !hasRow.get(item.id)) images.push(item);
   }
-  const rows = await readImageRows(db, images, { ...options, shared });
-  return { rows, videos, skipped: images.length - rows.length };
+  const loaded = await readImageRows(db, images, { ...options, shared });
+  const rows = loaded.filter(Boolean);
+  const skippedIds = images.filter((_, position) => !loaded[position]).map(item => item.id);
+  return { rows, videos, skipped: skippedIds.length, skippedIds };
 }
 
-function commitImagePage(db, state, { oldest, top, atEnd }, { rows, videos, skipped }, { refresh, pending, shared, categorized }) {
-  const done = Boolean(atEnd || (refresh && oldest && oldest <= pending.floor));
+function writeImageRows(db, { rows, videos }, { shared, categorized }) {
+  const columns = shared ? 'id,created,a,b,c,d,flags,crop_views' : categorized ? 'id,created,a,b,c,d,flags' : 'id,created,a,b,c,d';
+  const placeholders = shared ? '?,?,?,?,?,?,?,?' : categorized ? '?,?,?,?,?,?,?' : '?,?,?,?,?,?';
+  const insert = db.prepare(`INSERT OR IGNORE INTO features (${columns}) VALUES (${placeholders})`);
+  let added = 0;
+  for (const { id, date, hash, flags, cropBlob } of rows) {
+    const values = [id, date, ...hash];
+    if (categorized) values.push(flags);
+    if (shared) values.push(cropBlob);
+    added += Number(insert.run(...values).changes);
+  }
+  const queuedVideos = shared ? enqueueVideos(db, videos) : 0;
+  return { added, queuedVideos };
+}
+
+function commitImagePage(db, state, { oldest, top, atEnd }, prepared, { refresh, pending, shared, categorized, floor = 0 }) {
+  const { skipped } = prepared;
+  const done = Boolean(atEnd || (refresh && oldest && oldest <= pending.floor) || (floor && oldest <= floor + 1));
+  const boundary = floor && done ? floor + 1 : oldest;
   const updated = { ...state, checkedAt: new Date().toISOString(), skippedImages: (state.skippedImages ?? 0) + skipped };
   if (refresh) {
     if (done) {
@@ -448,28 +499,65 @@ function commitImagePage(db, state, { oldest, top, atEnd }, { rows, videos, skip
     }
   } else {
     updated.newest = state.newest || top;
-    updated.oldest = oldest;
-    updated.historyDone = done;
+    if (floor && updated.newest < boundary) throw new Error('Das absteigende Archivende liegt vor dem bestätigten oberen Cursor.');
+    updated.oldest = boundary;
+    if (!floor) updated.historyDone = done;
   }
 
   db.exec('BEGIN IMMEDIATE');
   try {
     if (JSON.stringify(checkpoint(db, 'scan')) !== JSON.stringify(state)) throw new Error('Ein anderer Import hat den Stand geändert. Starte den Import erneut.');
-    const columns = shared ? 'id,created,a,b,c,d,flags,crop_views' : categorized ? 'id,created,a,b,c,d,flags' : 'id,created,a,b,c,d';
-    const placeholders = shared ? '?,?,?,?,?,?,?,?' : categorized ? '?,?,?,?,?,?,?' : '?,?,?,?,?,?';
-    const insert = db.prepare(`INSERT OR IGNORE INTO features (${columns}) VALUES (${placeholders})`);
-    let added = 0;
-    for (const { id, date, hash, flags, cropBlob } of rows) {
-      const values = [id, date, ...hash];
-      if (categorized) values.push(flags);
-      if (shared) values.push(cropBlob);
-      added += Number(insert.run(...values).changes);
-    }
-    const queuedVideos = shared ? enqueueVideos(db, videos) : 0;
+    const { added, queuedVideos } = writeImageRows(db, prepared, { shared, categorized });
     saveCheckpoint(db, 'scan', updated);
     db.exec('COMMIT');
-    const result = shared ? { done, added, skipped, oldest, queuedVideos } : { done, added, skipped, oldest };
+    const result = shared ? { done, added, skipped, oldest: boundary, queuedVideos } : { done, added, skipped, oldest: boundary };
     return { updated, result };
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function restrictImageRows({ rows, videos, skippedIds }, includes) {
+  const skipped = skippedIds.filter(includes).length;
+  return { rows: rows.filter(row => includes(row.id)), videos: videos.filter(item => includes(item.id)), skipped };
+}
+
+function imageFrontsMeet(descending, ascending) {
+  return Boolean(descending.oldest && ascending.newest >= descending.oldest);
+}
+
+function commitAscendingImagePage(db, state, { oldest, top, atStart }, prepared, mode, section) {
+  const key = section?.name ?? 'scan_from_oldest';
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (JSON.stringify(checkpoint(db, key)) !== JSON.stringify(state)) {
+      throw new Error('Ein anderer Archivcrawler hat den aufsteigenden Stand geändert.');
+    }
+    const descending = section ? {} : checkpoint(db, 'scan');
+    if (!section && (descending.historyDone || imageFrontsMeet(descending, state))) {
+      db.exec('COMMIT');
+      return { updated: state, result: { oldest: state.oldest, newest: state.newest, done: true, added: 0, skipped: 0, queuedVideos: 0 } };
+    }
+    const cutoff = section ? section.through + 1 : descending.oldest ?? Infinity;
+    if (atStart && top < (section?.through ?? cutoff) && (section || cutoff !== Infinity)) {
+      throw new Error('Der aufsteigende Archivcursor endet vor der bestätigten Gegengrenze.');
+    }
+    const crossed = top >= (section ? section.through : cutoff);
+    const done = crossed || atStart;
+    const filtered = restrictImageRows(prepared, id => id < cutoff);
+    const { added, queuedVideos } = writeImageRows(db, filtered, mode);
+    const newest = section && done ? section.through : Math.max(state.newest ?? 0, Math.min(top, cutoff));
+    const updated = {
+      ...state, oldest: state.oldest ?? (section && oldest > newest ? undefined : Math.min(oldest, newest)),
+      newest, checkedAt: new Date().toISOString(),
+      skippedImages: (state.skippedImages ?? 0) + filtered.skipped,
+    };
+    if (section) Object.assign(updated, { after: section.after, through: section.through, sectionDone: done });
+    else if (atStart && cutoff === Infinity) updated.historyDone = true;
+    saveCheckpoint(db, key, updated);
+    db.exec('COMMIT');
+    return { updated, result: { oldest: updated.oldest, newest, done, added, skipped: filtered.skipped, queuedVideos } };
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
@@ -490,37 +578,79 @@ export async function scanPage(db, { refresh = false, request = fetch, decode, d
   return commitImagePage(db, state, page, prepared, { ...mode, refresh, pending }).result;
 }
 
-export async function scanArchivePages(db, { pages, request = fetch, decode, delay = 0, deadline, access, now = Date.now, onPage } = {}) {
+export async function scanArchiveFromOldest(db, options = {}) {
+  return crawlImageArchive(db, options, true);
+}
+
+export async function scanArchivePages(db, options = {}) {
+  return crawlImageArchive(db, options, false);
+}
+
+async function crawlImageArchive(db, { pages, request = fetch, decode, delay = 0, deadline, access, now = Date.now, onPage,
+  section, floor = 0 }, ascending) {
   if (!Number.isInteger(pages) || pages < 1) throw new RangeError('Der Archivimport benötigt mindestens eine Seite.');
+  if (!Number.isInteger(floor) || floor < 0 || floor >= 0xffffffff || (ascending && floor)) {
+    throw new RangeError('Die Untergrenze des absteigenden Archivimports ist ungültig.');
+  }
+  if (section !== undefined && (!ascending || !section || !/^scan_[a-z0-9_]{1,60}$/.test(section.name) ||
+      !Number.isInteger(section.after) || section.after < 0 || !isId(section.through) || section.through <= section.after)) {
+    throw new RangeError('Die Grenzen des aufsteigenden Archivabschnitts sind ungültig.');
+  }
   const mode = imageMode(db, access);
   const controller = new AbortController();
   const signal = deadline ? AbortSignal.any([deadline, controller.signal]) : controller.signal;
   const options = { ...mode, request, decode, deadline: signal, access, now, startImage: imageRequestSlots(db, delay, now), lanes: 2 };
-  let state = checkpoint(db, 'scan');
-  let cursor = state.oldest;
-  let end = Boolean(state.historyDone);
+  const prefetch = section && section.name !== 'scan_from_oldest' ? 1 : 4;
+  const readOpposite = section ? () => ({}) : () => checkpoint(db, ascending ? 'scan' : 'scan_from_oldest');
+  let state = checkpoint(db, ascending ? section?.name ?? 'scan_from_oldest' : 'scan');
+  const adoptingOldest = section?.name === 'scan_from_oldest' && section.after === 0 && state.through === undefined &&
+    isId(state.newest) && state.newest < section.through;
+  if (section && !adoptingOldest && Object.keys(state).length && (state.after !== section.after || state.through !== section.through)) {
+    throw new Error('Die Grenzen des gespeicherten Archivabschnitts weichen vom Importplan ab.');
+  }
+  if (ascending && !section && state.through !== undefined) {
+    throw new Error('Der gespeicherte Archivabschnitt benötigt seine ursprünglichen Grenzen.');
+  }
+  let cursor = ascending ? state.newest ?? section?.after ?? 0 : state.oldest;
+  const combinedHistoryDone = opposite => !section && (ascending
+    ? Boolean(opposite.historyDone || imageFrontsMeet(opposite, state))
+    : Boolean((state.newest && opposite.historyDone) || imageFrontsMeet(state, opposite)));
+  let end = Boolean(state.historyDone || state.sectionDone || (floor && state.oldest <= floor + 1) || combinedHistoryDone(readOpposite()));
   let planned = 0;
   let stopped = false;
   let planningFailure;
   const pending = [];
-  const total = { pages: 0, added: 0, skipped: 0, queuedVideos: 0, oldest: cursor, done: end };
+  const total = { pages: 0, added: 0, skipped: 0, queuedVideos: 0, oldest: state.oldest, done: end };
+  if (ascending) total.newest = state.newest;
 
   try {
     while (pending.length || (!end && !stopped && planned < pages)) {
-      while (pending.length < 3 && !end && !stopped && planned < pages) {
+      while (pending.length < prefetch && !end && !stopped && planned < pages) {
+        if (combinedHistoryDone(readOpposite())) {
+          end = true;
+          total.done = true;
+          break;
+        }
         let page;
         try {
-          page = await listImagePage(db, { ...options, cursor, newest: state.newest });
+          page = ascending
+            ? await listAscendingImagePage(db, cursor, options)
+            : await listImagePage(db, { ...options, cursor, newest: state.newest });
         } catch (error) {
           planningFailure = error;
           stopped = true;
           break;
         }
         if (stopped) break;
-        cursor = page.oldest;
-        end = page.atEnd;
+        const opposite = readOpposite();
+        const cutoff = section ? section.through + 1 : opposite.oldest ?? Infinity;
+        const items = ascending ? page.items.filter(item => item.id < cutoff) : page.items;
+        cursor = ascending ? page.top : page.oldest;
+        end = ascending ? Boolean(page.atStart || page.top >= (section ? section.through : cutoff) || opposite.historyDone)
+          : Boolean(page.atEnd || (floor && page.oldest <= floor + 1) ||
+            (page.oldest && opposite.newest >= page.oldest) || (state.newest && opposite.historyDone));
         planned++;
-        const processing = prepareImagePage(db, page.items, options).then(
+        const processing = prepareImagePage(db, items, { ...options, floor: ascending ? 0 : Math.max(floor, opposite.newest ?? 0) }).then(
           result => ({ result }),
           failure => {
             stopped = true;
@@ -532,19 +662,29 @@ export async function scanArchivePages(db, { pages, request = fetch, decode, del
       if (!pending.length) break;
       const { page, processing } = pending.shift();
       const outcome = await processing;
+      const opposite = readOpposite();
+      if (combinedHistoryDone(opposite)) {
+        total.done = true;
+        break;
+      }
       if ('failure' in outcome) throw outcome.failure;
-      // Completion of this page is independent of later prefetched pages.
-      const { updated, result } = commitImagePage(db, state, page, outcome.result, mode);
+      const prepared = ascending || opposite.newest === undefined ? outcome.result : restrictImageRows(outcome.result, id => id > opposite.newest);
+      // The next page is committed only after every earlier page in this direction.
+      const { updated, result } = ascending
+        ? commitAscendingImagePage(db, state, page, prepared, mode, section)
+        : commitImagePage(db, state, page, prepared, { ...mode, floor });
       state = updated;
       total.pages++;
       total.added += result.added;
       total.skipped += result.skipped;
       total.queuedVideos += result.queuedVideos ?? 0;
       total.oldest = result.oldest;
-      total.done = result.done;
-      onPage?.(result, total.pages);
+      if (ascending) total.newest = result.newest;
+      total.done = result.done || combinedHistoryDone(opposite);
+      onPage?.({ ...result, done: total.done }, total.pages);
+      if (total.done) break;
     }
-    if (planningFailure) throw planningFailure;
+    if (planningFailure && !total.done) throw planningFailure;
     return total;
   } finally {
     controller.abort();
@@ -614,7 +754,9 @@ function pauseVideoWorker(db, failure, now) {
 export async function discoverVideoPage(db, { access, refresh = false, deadline, delay = 250, now = Date.now } = {}) {
   videoSession(db, access);
   const state = checkpoint(db, 'video_feed');
-  if ((!refresh && state.historyDone) || (refresh && !state.newest)) return { done: true, queued: 0 };
+  if ((!refresh && state.newest && archiveCoverage(db, state).historyComplete) || (refresh && !state.newest)) {
+    return { done: true, queued: 0 };
+  }
   const resumeAt = catalogImportResumeAt(db);
   if (resumeAt > now()) return { paused: true, resumeAt };
 
@@ -788,7 +930,7 @@ async function finishVideoJob(db, job, options, now) {
   }
 }
 
-export async function drainVideoQueue(db, { onResult = () => {}, waitForWork, shouldStop, ...options } = {}) {
+export async function drainVideoQueue(db, { onResult = () => {}, waitForWork, shouldStop, workers = 2, ...options } = {}) {
   let stopped = false;
   async function work() {
     try {
@@ -808,20 +950,63 @@ export async function drainVideoQueue(db, { onResult = () => {}, waitForWork, sh
       throw error;
     }
   }
-  const workers = await Promise.allSettled([work(), work()]);
-  const failed = workers.find(result => result.status === 'rejected');
+  const outcomes = await Promise.allSettled(Array.from({ length: workers }, work));
+  const failed = outcomes.find(result => result.status === 'rejected');
   if (failed) throw failed.reason;
+}
+
+function planArchiveSections(db) {
+  const saved = checkpoint(db, 'archive_sections');
+  if (saved.sections) return saved;
+  const descending = checkpoint(db, 'scan');
+  const ascending = checkpoint(db, 'scan_from_oldest');
+  const lower = ascending.newest ?? 0;
+  const unscanned = descending.oldest - 1 - lower;
+  if (descending.historyDone || ascending.historyDone || !(unscanned >= archiveSectionCount * 100)) return { sections: [] };
+
+  const splits = Array.from({ length: archiveSectionCount - 1 }, (_, index) =>
+    lower + Math.floor(unscanned * (index + 1) / archiveSectionCount));
+  const sections = splits.slice(0, -1).map((after, index) => ({
+    name: `scan_section_${index + 1}`, after, through: splits[index + 1],
+  }));
+  const plan = { oldestThrough: splits[0], newestFloor: splits.at(-1), sections };
+  saveCheckpoint(db, 'archive_sections', plan);
+  return plan;
+}
+
+function archiveCoverage(db, descending) {
+  const ascending = checkpoint(db, 'scan_from_oldest');
+  const { sections = [] } = checkpoint(db, 'archive_sections');
+  let oldestFirstThroughId = ascending.newest ?? 0;
+  let activeArchiveSections = 0;
+  for (const section of sections) {
+    const state = checkpoint(db, section.name);
+    if (!state.sectionDone) activeArchiveSections++;
+    if (section.after <= oldestFirstThroughId && state.newest > oldestFirstThroughId) {
+      oldestFirstThroughId = state.newest;
+    }
+  }
+  return {
+    newestId: descending.newest ?? (ascending.historyDone ? oldestFirstThroughId : null),
+    oldestId: descending.oldest ?? null,
+    ...(oldestFirstThroughId ? { oldestFirstThroughId } : {}),
+    ...(activeArchiveSections ? { activeArchiveSections } : {}),
+    historyComplete: Boolean(descending.historyDone || ascending.historyDone ||
+      (descending.oldest && oldestFirstThroughId > 0 && oldestFirstThroughId >= descending.oldest - 1)),
+    refreshPending: Boolean(descending.refresh),
+  };
 }
 
 function manifestFor(db, packs) {
   const count = packs.reduce((total, pack) => total + pack.count, 0);
   const state = checkpoint(db, 'scan');
+  const { sections = [] } = checkpoint(db, 'archive_sections');
+  const otherSections = ['scan_from_oldest', ...sections.map(section => section.name)].map(name => checkpoint(db, name));
   const dates = db.prepare('SELECT MIN(NULLIF(created,0)) AS oldest, MAX(NULLIF(created,0)) AS newest FROM features').get();
   const isoDate = value => value ? new Date(value * 1000).toISOString() : null;
-  return { format, count, packs, checkedAt: state.checkedAt ?? null,
+  return { format, count, packs, checkedAt: [state, ...otherSections].map(section => section.checkedAt).filter(Boolean).sort().at(-1) ?? null,
     indexedOldestAt: isoDate(dates.oldest), indexedNewestAt: isoDate(dates.newest),
-    coverage: { newestId: state.newest ?? null, oldestId: state.oldest ?? null, historyComplete: Boolean(state.historyDone),
-      refreshPending: Boolean(state.refresh), skippedImages: state.skippedImages ?? 0 } };
+    coverage: { ...archiveCoverage(db, state), skippedImages: [state, ...otherSections].reduce((sum, section) => sum + (section.skippedImages ?? 0), 0) } };
 }
 
 const packName = (bytes, prefix = 'p') => `${prefix}-${createHash('sha256').update(bytes).digest('hex').slice(0, 20)}.bin`;
@@ -948,8 +1133,9 @@ export function exportSharedVideoCatalog(db, out) {
     }
     finishPack();
     const state = checkpoint(db, 'scan');
+    const ascending = checkpoint(db, 'scan_from_oldest');
     const discovery = checkpoint(db, 'video_feed');
-    const backfillPending = !discovery.historyDone;
+    const coverage = archiveCoverage(db, discovery);
     const worker = checkpoint(db, 'video_worker');
     const { pending, retry, unavailable } = db.prepare(`SELECT COUNT(CASE WHEN unavailable = 0 THEN 1 END) AS pending,
       COUNT(CASE WHEN unavailable = 0 AND attempts > 0 THEN 1 END) AS retry,
@@ -957,9 +1143,8 @@ export function exportSharedVideoCatalog(db, out) {
     const count = packs.reduce((sum, pack) => sum + pack.count, 0);
     manifest = validateVideoCatalog({ format: videoFormat, sampleMs, audience: 'shared',
       count, packs: packs.sort((first, second) => second.maxId - first.maxId),
-      checkedAt: [state.checkedAt, discovery.checkedAt, worker.checkedAt].filter(Boolean).sort().at(-1) ?? null,
-      coverage: { newestId: discovery.newest ?? null, oldestId: discovery.oldest ?? null,
-        historyComplete: !backfillPending, refreshPending: Boolean(discovery.refresh), backfillPending,
+      checkedAt: [state.checkedAt, ascending.checkedAt, discovery.checkedAt, worker.checkedAt].filter(Boolean).sort().at(-1) ?? null,
+      coverage: { ...coverage, backfillPending: !coverage.historyComplete,
         discoveredVideos: count + pending + unavailable, indexedVideos: count, pendingVideos: pending,
         retryVideos: retry, unavailableVideos: unavailable } });
     db.exec('COMMIT');
@@ -1043,7 +1228,7 @@ async function readSession(cookieStdin) {
   });
 }
 
-export async function runVideoWorker(db, { access, deadline, pages, seconds, verified = false, delay, videoDecode, externalProducer, videoJobs }) {
+export async function runVideoWorker(db, { access, deadline, pages, seconds, verified = false, delay, videoDecode, externalProducer, videoJobs, workers = 2 }) {
   const logPause = resumeAt => console.log(`Videoimport pausiert bis ${new Date(resumeAt).toISOString()}.`);
   const resumeAt = catalogImportResumeAt(db);
   if (resumeAt > Date.now()) {
@@ -1085,7 +1270,8 @@ export async function runVideoWorker(db, { access, deadline, pages, seconds, ver
     try {
       for (let page = 0; page < pages && !historyBudget?.aborted && !pausedUntil; page++) {
         const state = checkpoint(db, 'video_feed');
-        const refresh = Boolean(state.newest) && (state.historyDone || (page === 0 && pages > 1));
+        const complete = archiveCoverage(db, state).historyComplete;
+        const refresh = Boolean(state.newest) && (complete || (page === 0 && pages > 1));
         const result = await discoverVideoPage(db, { access: discoveryAccess, refresh, deadline: historyBudget, ...pace });
         if (result.paused) {
           recordPause(result.resumeAt);
@@ -1095,7 +1281,7 @@ export async function runVideoWorker(db, { access, deadline, pages, seconds, ver
           discovered += result.queued;
           notify();
         }
-        if ((result.done && (!refresh || state.historyDone)) || result.deferred) break;
+        if ((result.done && (!refresh || complete)) || result.deferred) break;
       }
     } catch (error) {
       if (!historyBudget?.aborted) throw error;
@@ -1113,10 +1299,10 @@ export async function runVideoWorker(db, { access, deadline, pages, seconds, ver
   }
   videoJobs?.addEventListener('queued', notify);
   deadline?.addEventListener('abort', notify, { once: true });
-  let workers;
+  let outcomes;
   try {
-    workers = await Promise.allSettled([discover(), drainVideoQueue(db, {
-      access, deadline, videoDecode, ...pace,
+    outcomes = await Promise.allSettled([discover(), drainVideoQueue(db, {
+      access, deadline, videoDecode, workers, ...pace,
       waitForWork: () => !pausedUntil && (discovering || externalActive) ? nextWork.promise : undefined,
       shouldStop: () => Boolean(pausedUntil),
       onResult(result) {
@@ -1131,7 +1317,7 @@ export async function runVideoWorker(db, { access, deadline, pages, seconds, ver
     videoJobs?.removeEventListener('queued', notify);
     deadline?.removeEventListener('abort', notify);
   }
-  const failed = workers.find(result => result.status === 'rejected');
+  const failed = outcomes.find(result => result.status === 'rejected');
   if (failed) throw failed.reason;
   if (pausedUntil) logPause(pausedUntil);
   console.log(`${discovered} weitere Videos im Archiv gefunden, ${indexed} indexiert, ${retry} zurückgestellt, ${unavailable} nicht indexierbar.`);
@@ -1145,16 +1331,17 @@ export function verifyCatalog(file, { personal = false, shared = false } = {}) {
     const { user_version: version } = db.prepare('PRAGMA user_version').get();
     if (version !== schema || db.prepare('PRAGMA quick_check(1)').get().quick_check !== 'ok') throw new Error('Indexdatenbank ist beschädigt.');
     const { count } = db.prepare('SELECT COUNT(*) AS count FROM features').get();
-    const usableImages = Boolean(count && checkpoint(db, 'scan').newest);
+    const ascending = checkpoint(db, 'scan_from_oldest');
+    const usableImages = Boolean(count && (checkpoint(db, 'scan').newest || isId(ascending.newest)));
     const videoTable = shared && db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'videos'").get();
     const videoCount = videoTable ? db.prepare('SELECT COUNT(*) AS count FROM videos').get().count : 0;
-    const usableVideos = videoCount && isId(checkpoint(db, 'video_feed').newest);
+    const usableVideos = videoCount && (isId(checkpoint(db, 'video_feed').newest) || isId(ascending.newest));
     if (!usableImages && !usableVideos) throw new Error('Der Index enthält keine Posts.');
     return { imageCount: count, videoCount };
   } finally { db.close(); }
 }
 
-async function importArchiveImages(db, { access, decode, deadline, pages, report, videoJobs }) {
+async function importArchiveImages(db, { access, decode, deadline, pages, report, videoJobs, floor = 0 }) {
   const options = { access, decode, deadline, delay: 0 };
   if (checkpoint(db, 'scan').newest) {
     const refreshDeadline = AbortSignal.any([deadline, AbortSignal.timeout(450000)]);
@@ -1172,9 +1359,9 @@ async function importArchiveImages(db, { access, decode, deadline, pages, report
       report('Aktuelle Beiträge werden im nächsten Lauf weiter ergänzt.');
     }
   }
-  if (pages) await scanArchivePages(db, { ...options, pages, onPage(result, page) {
+  if (pages) await scanArchivePages(db, { ...options, pages, floor, onPage(result, page) {
     if (result.queuedVideos) videoJobs.dispatchEvent(new Event('queued'));
-    report(`Archivseite ${page}: ${result.added} Bilder neu, ${result.skipped} übersprungen, bis #${result.oldest ?? '?'}.`);
+    report(`Neu → alt, Seite ${page}: ${result.added} Bilder neu, ${result.skipped} übersprungen, bis #${result.oldest ?? '?'}.`);
   } });
 }
 
@@ -1198,14 +1385,30 @@ export async function runArchiveImport(db, {
     throw error;
   }
 
-  report('Bildseiten und Video-Warteschlange werden gleichzeitig bearbeitet.');
+  const plan = pages ? planArchiveSections(db) : { sections: [] };
+  report(`${2 + plan.sections.length} Archivcrawler für ältere, mittlere und neuere Beiträge. Vier Videocrawler indexieren parallel.`);
   const videoJobs = new EventTarget();
-  const images = importArchiveImages(db, { access, decode, deadline, pages, report, videoJobs });
+  const options = { access, decode, deadline, pages, report, videoJobs };
+  const oldestSection = plan.oldestThrough ? { name: 'scan_from_oldest', after: 0, through: plan.oldestThrough } : undefined;
+  const ascending = [{ label: 'Alt → neu', section: oldestSection }, ...plan.sections.map((section, index) => ({
+    label: `Abschnitt ${index + 2} (#${section.after + 1}–#${section.through})`, section,
+  }))];
+  const sweeps = [importArchiveImages(db, { ...options, floor: plan.newestFloor })];
+  if (pages) {
+    for (const { label, section } of ascending) {
+      sweeps.push(scanArchiveFromOldest(db, { ...options, section, onPage(result, page) {
+        if (result.queuedVideos) videoJobs.dispatchEvent(new Event('queued'));
+        report(`${label}, Seite ${page}: ${result.added} Bilder neu, ${result.queuedVideos} Videos vorgemerkt, bis #${result.newest}.`);
+      } }));
+    }
+  }
+  const crawlers = Promise.allSettled(sweeps);
   const videos = runVideoWorker(db, {
-    access, deadline, pages: videoPages, seconds, delay: 0, verified: true, externalProducer: images, videoJobs,
+    access, deadline, pages: videoPages, seconds, delay: 0, verified: true, externalProducer: crawlers, videoJobs, workers: 4,
   });
-  const outcomes = await Promise.allSettled([images, videos]);
-  const names = ['Bildimport', 'Videoimport'];
+  const [crawlOutcomes, videoOutcomes] = await Promise.all([crawlers, Promise.allSettled([videos])]);
+  const outcomes = [...crawlOutcomes, ...videoOutcomes];
+  const names = ['Archivimport neu → alt', ...(pages ? ascending.map(entry => entry.label) : []), 'Videoimport'];
   for (const [index, outcome] of outcomes.entries()) {
     if (outcome.status !== 'rejected' || outcome.reason instanceof ArchivePausedError || deadline.aborted || getResumeAt() > Date.now()) continue;
     report(`::warning::${names[index]} unterbrochen. ${outcome.reason.message}`);
