@@ -114,7 +114,7 @@ test('video rate limiting preserves image progress and resumes the shared queue 
   } finally { db.close(); }
 });
 
-test('four video workers decode distinct jobs and commit each once', { timeout: 2000 }, async () => {
+test('four video workers decode distinct jobs from recent listings without exact-ID requests', { timeout: 2000 }, async () => {
   const db = openCatalog(':memory:', { shared: true });
   const items = [post(215, 1, 'mp4'), post(214, 2, 'webm'), post(213, 4, 'mp4'), post(212, 8, 'webm')];
   const lookedUp = [];
@@ -145,8 +145,8 @@ test('four video workers decode distinct jobs and commit each once', { timeout: 
       if (result.indexed) resultIds.push(result.id);
     } });
     assert.equal(peak, 4);
-    assert.deepEqual(lookedUp, [215, 214, 213, 212]);
-    assert.deepEqual(resultIds.toSorted((a, b) => b - a), lookedUp);
+    assert.deepEqual(lookedUp, []);
+    assert.deepEqual(resultIds.toSorted((a, b) => b - a), [215, 214, 213, 212]);
     assert.equal(db.prepare('SELECT COUNT(*) AS count FROM videos').get().count, 4);
     assert.equal(db.prepare('SELECT COUNT(*) AS count FROM video_jobs').get().count, 0);
   } finally { db.close(); }
@@ -175,7 +175,7 @@ test('parallel Retry-After stops undispatched work and preserves the other claim
     async image() { assert.fail('No new media request should reach a paused source'); },
   };
   try {
-    await discoverVideoPage(db, { access, delay: 0 });
+    await discoverVideoPage(db, { access: { ...access }, delay: 0 });
     const options = { access, delay: 0, now: () => clock, async videoDecode() { assert.fail('No video should be decoded'); } };
     await drainVideoQueue(db, { ...options, onResult(result) {
       if (result.reason === 'rate-limit') limiterSaved.resolve();
@@ -348,7 +348,7 @@ test('the v3 upgrade preserves existing fingerprints and independently finds old
     assert.deepEqual(db.prepare('SELECT id FROM video_jobs ORDER BY id').all().map(row => row.id), [60, 96]);
     const largeSample = { durationMs: 650_000, hashes: new Uint32Array(2_600).fill(7) };
     assert.deepEqual(await drainVideoJob(db, { access, delay: 0, videoDecode: async () => largeSample }), { id: 96, indexed: true });
-    assert.deepEqual(calls, ['older:null', 'older:97', 'id:96']);
+    assert.deepEqual(calls, ['older:null', 'older:97']);
     assert.equal(db.prepare('SELECT duration_ms FROM videos WHERE id = 96').get().duration_ms, 650_000);
     const index = exportSharedVideoCatalog(db, dir);
     assert.equal(index.coverage.oldestId, 60);
@@ -374,13 +374,20 @@ test('metadata recovery and retries use the exact post and preserve a transientl
     { path: '//example.net/bad.mp4', mimeType: 'video/mp4', fileSize: 1 },
   ] };
   const used = [];
+  const cachedAttempts = [];
+  const lookups = [];
   const access = {
     async feed(url) {
       const id = url.searchParams.get('id');
       assert.ok(!id || id === '90');
+      if (id) lookups.push(id);
       return Response.json({ items: id ? [post(89, 8, 'mp4'), item] : [listItem], atEnd: true });
     },
     async image(url, flags) {
+      if (flags === 1) {
+        cachedAttempts.push(url.pathname);
+        return new Response(null, { status: 403 });
+      }
       assert.equal(flags, 4);
       assert.equal(url.host, 'vid-hot.pr0.app');
       used.push(url.pathname);
@@ -398,10 +405,66 @@ test('metadata recovery and retries use the exact post and preserve a transientl
     clock += 2 * 60_000;
     fail = false;
     assert.deepEqual(await drainVideoJob(db, options), { id: 90, indexed: true });
+    assert.deepEqual(cachedAttempts, [`/${listItem.image}`]);
+    assert.deepEqual(lookups, ['90', '90']);
     assert.deepEqual(used, [`/${item.variants[0].path}`, `/${item.image}`, `/${item.variants[0].path}`]);
     assert.equal(db.prepare('SELECT flags FROM videos WHERE id = 90').get().flags, 4);
     assert.deepEqual(db.prepare('PRAGMA table_info(video_jobs)').all().map(row => row.name),
       ['id', 'flags', 'attempts', 'next_attempt_ms', 'failure', 'unavailable']);
+  } finally { db.close(); }
+});
+
+test('an unchanged exact-video lookup does not download the failed cached rendition again', async () => {
+  const db = openCatalog(':memory:', { shared: true });
+  const item = post(215, 2, 'mp4');
+  const requests = [];
+  const access = {
+    async feed(url) {
+      requests.push(url.searchParams.get('id') ? 'post' : 'feed');
+      return Response.json({ items: [item], atEnd: true });
+    },
+    async image() {
+      requests.push('media');
+      return new Response(Uint8Array.of(1));
+    },
+  };
+  try {
+    await discoverVideoPage(db, { access, delay: 0 });
+    assert.ok(!JSON.stringify(db.prepare('SELECT value FROM state').all()).includes(item.image));
+    assert.deepEqual(await drainVideoJob(db, { access, delay: 0, videoDecode: async () => null }),
+      { id: item.id, unavailable: true, retry: false, reason: 'decode' });
+    assert.deepEqual(requests, ['feed', 'media', 'post']);
+  } finally { db.close(); }
+});
+
+test('an expired video listing uses current metadata and honors media Retry-After', async () => {
+  const db = openCatalog(':memory:', { shared: true });
+  const items = [post(215, 1, 'mp4'), post(214, 2, 'webm')];
+  const lookedUp = [];
+  let clock = Date.now();
+  const access = {
+    async feed(url) {
+      const id = Number(url.searchParams.get('id'));
+      if (id) lookedUp.push(id);
+      return Response.json({ items: id ? items.filter(item => item.id === id) : items, atEnd: true });
+    },
+    async image(url) {
+      if (url.pathname.endsWith('source-215.mp4')) return new Response(null, { status: 429, headers: { 'Retry-After': '37' } });
+      return new Response(Uint8Array.of(1));
+    },
+  };
+  const options = { access, delay: 0, now: () => clock, videoDecode: async () => sample };
+  try {
+    await discoverVideoPage(db, options);
+    assert.deepEqual(await drainVideoJob(db, options), { id: 215, paused: true, resumeAt: clock + 37_000,
+      unavailable: false, retry: true, reason: 'rate-limit' });
+    assert.deepEqual(lookedUp, []);
+    clock += 5 * 60_000;
+    items[0] = post(215, 8, 'webm');
+    assert.deepEqual(await drainVideoJob(db, options), { id: 215, indexed: true });
+    assert.deepEqual(await drainVideoJob(db, options), { id: 214, indexed: true });
+    assert.deepEqual(lookedUp, [215, 214]);
+    assert.equal(db.prepare('SELECT flags FROM videos WHERE id = 215').get().flags, 8);
   } finally { db.close(); }
 });
 

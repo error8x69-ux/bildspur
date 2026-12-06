@@ -48,6 +48,14 @@ function prepareSharedMediaTables(db) {
         crop_views IS NULL OR (typeof(crop_views) = 'blob' AND length(crop_views) = ${cropBlobBytes})
       )`);
     }
+    db.exec(`CREATE TABLE IF NOT EXISTS image_staging (
+      id INTEGER PRIMARY KEY,
+      source_hash BLOB NOT NULL CHECK (typeof(source_hash) = 'blob' AND length(source_hash) = 32),
+      created INTEGER NOT NULL,
+      a INTEGER NOT NULL, b INTEGER NOT NULL, c INTEGER NOT NULL, d INTEGER NOT NULL,
+      flags INTEGER NOT NULL CHECK (flags BETWEEN 1 AND 31),
+      crop_views BLOB CHECK (crop_views IS NULL OR (typeof(crop_views) = 'blob' AND length(crop_views) = ${cropBlobBytes}))
+    )`);
     const hasTable = name => db.prepare('SELECT 1 FROM sqlite_schema WHERE type = \'table\' AND name = ?').get(name);
     if (!hasTable('video_jobs')) {
       const oldVideos = hasTable('videos');
@@ -388,7 +396,15 @@ function archivePageSlots(limit) {
   };
 }
 
-async function readImageRows(db, images, { startImage, lanes, deadline, now, ...options }) {
+function stagedImageRows(db) {
+  return {
+    read: db.prepare('SELECT created,a,b,c,d,crop_views FROM image_staging WHERE id = ? AND flags = ? AND source_hash = ?'),
+    write: db.prepare(`INSERT OR REPLACE INTO image_staging(id,source_hash,created,a,b,c,d,flags,crop_views)
+      SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM features WHERE id = ?)`),
+  };
+}
+
+async function readImageRows(db, images, { startImage, lanes, deadline, now, stageImages, ...options }) {
   const controller = new AbortController();
   const signal = deadline ? AbortSignal.any([deadline, controller.signal]) : controller.signal;
   const rows = new Array(images.length);
@@ -402,13 +418,24 @@ async function readImageRows(db, images, { startImage, lanes, deadline, now, ...
     }
   }
   const settings = { ...options, signal, failPage };
+  const staging = stageImages ? stagedImageRows(db) : undefined;
 
   async function lane() {
     try {
       while (next < images.length && !signal.aborted) {
         const index = next++;
-        const { loading } = await startImage(() => readImageRow(images[index], settings), signal);
-        rows[index] = await loading;
+        const item = images[index];
+        const sourceHash = staging && createHash('sha256').update(item.image).digest();
+        const cached = staging?.read.get(item.id, item.flags, sourceHash);
+        if (cached) {
+          const { created, a, b, c, d, crop_views: cropBlob } = cached;
+          rows[index] = { id: item.id, date: created, hash: [a, b, c, d], flags: item.flags, cropBlob };
+          continue;
+        }
+        const { loading } = await startImage(() => readImageRow(item, settings), signal);
+        const row = await loading;
+        rows[index] = row;
+        if (row && staging) staging.write.run(row.id, sourceHash, row.date, ...row.hash, row.flags, row.cropBlob, row.id);
       }
     } catch (error) {
       if (error !== failure) failPage(error);
@@ -518,6 +545,10 @@ function writeImageRows(db, { rows, videos }, { shared, categorized }) {
   return { added, queuedVideos };
 }
 
+function clearStagedImages(db, lower, upper) {
+  db.prepare('DELETE FROM image_staging WHERE id BETWEEN ? AND ?').run(lower, upper);
+}
+
 function commitImagePage(db, state, { oldest, top, atEnd }, prepared, { refresh, pending, shared, categorized, floor = 0 }) {
   const { skipped } = prepared;
   const done = Boolean(atEnd || (refresh && oldest && oldest <= pending.floor) || (floor && oldest <= floor + 1));
@@ -541,6 +572,7 @@ function commitImagePage(db, state, { oldest, top, atEnd }, prepared, { refresh,
   try {
     if (JSON.stringify(checkpoint(db, 'scan')) !== JSON.stringify(state)) throw new Error('Ein anderer Import hat den Stand geändert. Starte den Import erneut.');
     const { added, queuedVideos } = writeImageRows(db, prepared, { shared, categorized });
+    if (shared && !refresh && isId(boundary)) clearStagedImages(db, boundary, state.oldest ? state.oldest - 1 : top);
     saveCheckpoint(db, 'scan', updated);
     db.exec('COMMIT');
     const result = shared ? { done, added, skipped, oldest: boundary, queuedVideos } : { done, added, skipped, oldest: boundary };
@@ -581,6 +613,7 @@ function commitAscendingImagePage(db, state, { oldest, top, atStart }, prepared,
     const filtered = restrictImageRows(prepared, id => id < cutoff);
     const { added, queuedVideos } = writeImageRows(db, filtered, mode);
     const newest = section && done ? section.through : Math.max(state.newest ?? 0, Math.min(top, cutoff));
+    if (mode.shared) clearStagedImages(db, (state.newest ?? section?.after ?? 0) + 1, newest);
     const updated = {
       ...state, oldest: state.oldest ?? (section && oldest > newest ? undefined : Math.min(oldest, newest)),
       newest, checkedAt: new Date().toISOString(),
@@ -632,7 +665,7 @@ async function crawlImageArchive(db, { pages, request = fetch, decode, delay = 0
   const mode = imageMode(db, access);
   const controller = new AbortController();
   const signal = deadline ? AbortSignal.any([deadline, controller.signal]) : controller.signal;
-  const options = { ...mode, request, decode, deadline: signal, access, now, startImage: imageRequestSlots(db, delay, now), lanes: 2 };
+  const options = { ...mode, request, decode, deadline: signal, access, now, startImage: imageRequestSlots(db, delay, now), lanes: 2, stageImages: mode.shared };
   const prefetch = section && section.name !== 'scan_from_oldest' ? 1 : 4;
   const readOpposite = section ? () => ({}) : () => checkpoint(db, ascending ? 'scan' : 'scan_from_oldest');
   let state = checkpoint(db, ascending ? section?.name ?? 'scan_from_oldest' : 'scan');
@@ -738,14 +771,39 @@ function videoSession(db, access) {
 }
 
 const videoActivity = new WeakMap();
+const videoMetadataSession = Symbol('videoMetadataSession');
+const videoMetadataLimit = 1024;
+const videoMetadataLifetime = 5 * minute;
 
 function getVideoActivity(db) {
   let activity = videoActivity.get(db);
   if (!activity) {
-    activity = { ids: new Set(), requestAfter: 0 };
+    activity = { ids: new Set(), metadata: new Map(), requestAfter: 0 };
     videoActivity.set(db, activity);
   }
   return activity;
+}
+
+function rememberVideoPosts(db, access, items, now) {
+  const { metadata } = getVideoActivity(db);
+  const session = access[videoMetadataSession] ?? access;
+  const pending = db.prepare('SELECT 1 FROM video_jobs WHERE id = ? AND unavailable = 0');
+  for (const item of items) {
+    if (!isId(item.id) || !isPr0Flags(item.flags) || !pending.get(item.id)) continue;
+    const paths = mediaPaths(item);
+    if (!paths.length || paths.length > 16 || paths.some(path => path.length > 256)) continue;
+    // Delivery paths belong only to the current process and authenticated session.
+    metadata.delete(item.id);
+    metadata.set(item.id, { session, paths, flags: item.flags, expiresAt: now + videoMetadataLifetime });
+    if (metadata.size > videoMetadataLimit) metadata.delete(metadata.keys().next().value);
+  }
+}
+
+function takeVideoMetadata(activity, access, id, now) {
+  const metadata = activity.metadata.get(id);
+  if (!metadata || metadata.session !== (access[videoMetadataSession] ?? access)) return undefined;
+  activity.metadata.delete(id);
+  if (metadata.expiresAt > now) return metadata;
 }
 
 class VideoImportPaused extends Error {
@@ -773,6 +831,7 @@ function pacedVideoAccess(db, activity, access, delay, now) {
     return request();
   }
   return {
+    [videoMetadataSession]: access[videoMetadataSession] ?? access,
     feed(url, deadline) {
       return send(() => access.feed(url, deadline), deadline);
     },
@@ -844,20 +903,23 @@ export async function discoverVideoPage(db, { access, refresh = false, deadline,
     updated.historyDone = done;
   }
 
+  const videos = items.filter(item => (!head || item.id > head.floor) && isPr0Flags(item.flags) && isVideo(item));
+  let queued;
   db.exec('BEGIN IMMEDIATE');
   try {
     if (JSON.stringify(checkpoint(db, 'video_feed')) !== JSON.stringify(state)) {
       db.exec('ROLLBACK');
       return { queued: 0 };
     }
-    const queued = enqueueVideos(db, items.filter(item => (!head || item.id > head.floor) && isPr0Flags(item.flags) && isVideo(item)));
+    queued = enqueueVideos(db, videos);
     saveCheckpoint(db, 'video_feed', updated);
     db.exec('COMMIT');
-    return { done, queued };
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
   }
+  rememberVideoPosts(db, access, videos, now());
+  return { done, queued };
 }
 
 async function readVideoPost(id, access, deadline, delay) {
@@ -872,17 +934,15 @@ async function readVideoPost(id, access, deadline, delay) {
   const item = feed.items.find(item => item?.id === id);
   if (!item) throw new SourceFailure('missing');
   if (!isPr0Flags(item.flags)) throw new SourceFailure('http');
-  return item;
+  return { flags: item.flags, paths: mediaPaths(item) };
 }
 
-async function importVideo(job, { access, videoDecode, deadline, delay }) {
-  const item = await readVideoPost(job.id, access, deadline, delay);
-  const paths = mediaPaths(item);
+async function importVideoMedia({ flags, paths }, { access, videoDecode, deadline, delay }) {
   if (!paths.length) throw new SourceFailure('media-path');
   let failure;
   for (const path of paths) {
     try {
-      const reply = await fetchPostMedia({ image: path, flags: item.flags }, true, access, undefined, deadline, delay);
+      const reply = await fetchPostMedia({ image: path, flags }, true, access, undefined, deadline, delay);
       if (!reply.ok) throw await responseFailure(reply);
       let sample;
       try { sample = await videoDecode(reply, videoPath.exec(path)[1].toLowerCase(), { deadline }); }
@@ -893,7 +953,7 @@ async function importVideo(job, { access, videoDecode, deadline, delay }) {
           !(hashes instanceof Uint32Array) || hashes.length < 2 || hashes.length % 2 !== 0 || hashes.length > 2 * maxVideoFrames) {
         throw new SourceFailure('capacity');
       }
-      return { flags: item.flags, durationMs, hashes };
+      return { flags, durationMs, hashes };
     } catch (error) {
       deadline?.throwIfAborted();
       if (isVideoImportPause(error)) throw error;
@@ -904,6 +964,22 @@ async function importVideo(job, { access, videoDecode, deadline, delay }) {
     }
   }
   throw failure;
+}
+
+async function importVideo(job, options) {
+  const { access, cached, deadline, delay } = options;
+  if (cached) {
+    try { return await importVideoMedia(cached, options); }
+    catch (error) {
+      deadline?.throwIfAborted();
+      if (isVideoImportPause(error) || error?.reason === 'rate-limit') throw error;
+      const fresh = await readVideoPost(job.id, access, deadline, delay);
+      if (fresh.flags === cached.flags && fresh.paths.length === cached.paths.length &&
+          fresh.paths.every(path => cached.paths.includes(path))) throw error;
+      return importVideoMedia(fresh, options);
+    }
+  }
+  return importVideoMedia(await readVideoPost(job.id, access, deadline, delay), options);
 }
 
 export async function drainVideoJob(db, { access, videoDecode = sampleVideo, deadline, delay = 250, now = Date.now } = {}) {
@@ -918,8 +994,9 @@ export async function drainVideoJob(db, { access, videoDecode = sampleVideo, dea
   if (!job) return { idle: true };
   activity.ids.add(job.id);
   try {
+    const cached = takeVideoMetadata(activity, access, job.id, now());
     const pacedAccess = pacedVideoAccess(db, activity, access, delay, now);
-    return await finishVideoJob(db, job, { access: pacedAccess, videoDecode, deadline, delay }, now);
+    return await finishVideoJob(db, job, { access: pacedAccess, cached, videoDecode, deadline, delay }, now);
   } finally {
     activity.ids.delete(job.id);
   }
