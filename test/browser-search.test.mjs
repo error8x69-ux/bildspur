@@ -133,18 +133,23 @@ test('worker reports coverage when it can search only some packs', async t => {
   const cropped = { ...makePack(65, hash.map(word => ~word)), flags: 8 };
   const queryPacks = [source, good, cropped];
   const data = new Map(queryPacks.map(pack => [pack.file, pack.buffer]));
+  const manifestPacks = queryPacks.map(({ buffer, ...pack }, index) => ({
+    ...pack, remote: { repository: 'owner/bildspur', revision: String(index + 1).repeat(40) },
+  }));
+  const packUrls = manifestPacks.map(({ file, remote }) =>
+    `https://raw.githubusercontent.com/${remote.repository}/${remote.revision}/index-data/${file}`);
   const fetched = [];
   globalThis.fetch.mock.mockImplementation(async url => {
     const file = String(url).split('/').at(-1);
-    assert.equal(String(url), new URL(`../site/index-data/${file}`, import.meta.url).href);
-    fetched.push(file);
+    fetched.push(String(url));
     return new Response(data.get(file));
   });
-  const manifestPacks = queryPacks.map(({ buffer, ...pack }) => pack);
   const before = messages.length;
   await handler({ data: { link: 'https://pr0.app/new/45', packs: manifestPacks, sourcePacks: [manifestPacks[0]] } });
-  assert.deepEqual(fetched, queryPacks.map(pack => pack.file));
+  assert.deepEqual(fetched, packUrls);
   assert.deepEqual(messages[before], { type: 'indexed-source', id: 45 });
+  assert.equal(messages.at(-1).scanned, 4);
+  assert.equal(messages.at(-1).missing, false);
   assert.deepEqual(messages.at(-1).results.map(hit => [hit.id, hit.flags, hit.transform]), [
     [35, 18, undefined], [46, 4, 'Ausschnitt verglichen'], [65, 8, 'Ausschnitt verglichen'],
   ]);

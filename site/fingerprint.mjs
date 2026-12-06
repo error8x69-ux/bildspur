@@ -84,7 +84,7 @@ export const cropRowBytes = 104;
 
 const rankDistance = hit => hit.rankDistance ?? hit.distance;
 const cropTransform = 'Ausschnitt verglichen';
-const compareMatches = (first, second) => rankDistance(first) - rankDistance(second) || first.id - second.id;
+export const compareMatches = (first, second) => rankDistance(first) - rankDistance(second) || first.id - second.id;
 
 function cropLimit(broad) {
   return broad ? { maxEach: 17, maxSum: 27 } : { maxEach: 13, maxSum: 19 };

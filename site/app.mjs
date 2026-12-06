@@ -359,7 +359,8 @@ async function search() {
       }
       if (data.type === 'progress') {
         progress.value = data.processed;
-        $('result-status').textContent = `${amount.format(data.processed)} von ${amount.format(total)} verarbeitet …`;
+        const partial = plan && data.results?.length ? 'Vorläufige Treffer · ' : '';
+        $('result-status').textContent = `${partial}${amount.format(data.processed)} von ${amount.format(total)} verarbeitet …`;
         if (plan && data.results) showResults(data.results, currentScope, batch, video);
         return;
       }

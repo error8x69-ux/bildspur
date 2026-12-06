@@ -1,5 +1,6 @@
-import { encodeRows, fingerprint, queryHashesForRecord, rankRows } from './fingerprint.mjs';
+import { compareMatches, encodeRows, fingerprint, queryHashesForRecord, rankRows } from './fingerprint.mjs';
 import { isPr0PostHost, loadPack, packStride, pr0PostId } from './catalog.mjs';
+import { scanIndexPacks } from './pack-search.mjs';
 import { fingerprintsForSearch } from './query-variants.mjs';
 
 const maxBytes = 16 * 1024 ** 2;
@@ -92,7 +93,7 @@ async function findIndexedQuery(link, sourcePacks) {
 self.addEventListener('message', async ({ data: request }) => {
   const { packs } = request;
   const broad = true;
-  const results = [];
+  let results = [];
   let scanned = 0;
   let skipped = 0;
   let firstPackError;
@@ -116,23 +117,17 @@ self.addEventListener('message', async ({ data: request }) => {
     }
     const queries = indexed ? indexed.queries : await fileHash(file, { broad });
     if (packs) {
-      const parallel = 2;
-      for (let position = 0; position < packs.length; position += parallel) {
-        const group = packs.slice(position, position + parallel);
-        const loaded = await Promise.allSettled(group.map(pack => pack.file === indexed?.file ? indexed.view : loadPack(pack)));
-        for (const [index, item] of loaded.entries()) {
-          const pack = group[index];
-          const { count, flags } = pack;
-          if (item.status === 'fulfilled') {
-            rankRows(item.value, queries, results, { broad, excluded, flags, stride: packStride(pack) });
-            scanned += count;
-          } else {
-            firstPackError ??= item.reason;
-            skipped += count;
-          }
-        }
-        self.postMessage({ type: 'progress', processed: scanned + skipped, results });
-      }
+      const coverage = await scanIndexPacks(packs, {
+        priorityFile: indexed?.file,
+        load: pack => pack.file === indexed?.file ? indexed.view : loadPack(pack),
+        rank: (view, pack, limit) => rankRows(view, queries, [], { broad, excluded, flags: pack.flags, stride: packStride(pack), limit }),
+        compare: compareMatches,
+        onProgress: update => {
+          ({ scanned, skipped, results } = update);
+          self.postMessage({ type: 'progress', processed: scanned + skipped, results });
+        },
+      });
+      ({ scanned, skipped, firstPackError, results } = coverage);
       if (!scanned && firstPackError) throw firstPackError;
     } else {
       const rows = [];

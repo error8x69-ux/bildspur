@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
+import { gzipSync } from 'node:zlib';
+import { encodeVideoDelta } from '../site/video-delta.mjs';
 import { encodeVideoPack, sampleMs } from '../site/video-format.mjs';
 import { prepareVideoQuery, rankVideoContainment } from '../site/video-match.mjs';
 
@@ -105,4 +108,36 @@ test('limits results across index packs, deduplicates posts, and honors excluded
   assert.deepEqual(results.map(hit => [hit.id, hit.averageDistance]), [[61, 4]]);
   rankVideoContainment(pack(video(61, embedded(query.hashes, 8, 22, 813)), video(62, embedded(noisy, 1, 23, 813))), query, results, options);
   assert.deepEqual(results.map(hit => [hit.id, hit.startMs, hit.averageDistance]), [[61, 4000, 0]]);
+});
+
+test('distributed remote video packs retain a short matching scene deep inside a long clip', async t => {
+  const query = video(0, timeline(28, 132));
+  const long = new Uint32Array(2 * 4800);
+  long.set(query.hashes, 2 * 4503);
+  const rows = [video(80, timeline(100, 98)), video(79, long)];
+  const assets = new Map();
+  const packs = rows.map((row, index) => {
+    const bytes = encodeVideoPack([row]);
+    const file = `v-${createHash('sha256').update(bytes).digest('hex').slice(0, 20)}.bin`;
+    const remote = { repository: 'owner/bildspur', revision: String(index + 1).repeat(40) };
+    const compressed = index && gzipSync(encodeVideoDelta(bytes));
+    const path = `/owner/bildspur/${remote.revision}/video-index-data/${file}${compressed ? '.dx.gz' : ''}`;
+    assets.set(path, compressed || bytes);
+    return { file, remote, count: 1, bytes: bytes.byteLength, flags: 4, ...(compressed && { delta: true, gzipBytes: compressed.byteLength }) };
+  });
+  let handler;
+  const messages = [];
+  globalThis.self = {
+    addEventListener(_type, callback) { handler = callback; },
+    postMessage(data) { messages.push(structuredClone(data)); },
+  };
+  t.after(() => { delete globalThis.self; });
+  t.mock.method(globalThis, 'fetch', async url => new Response(assets.get(url.pathname)));
+  await import('../site/video-worker.mjs');
+  await handler({ data: { query, packs } });
+  const final = messages.at(-1);
+  assert.equal(final.type, 'done');
+  assert.equal(final.scanned, 2);
+  assert.equal(final.missing, false);
+  assert.deepEqual(final.results.map(hit => [hit.id, hit.startMs]), [[79, 4503 * sampleMs]]);
 });

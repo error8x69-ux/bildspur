@@ -205,7 +205,7 @@ function evaluateAlignment(hashes, frames, { offset, rate }) {
   };
 }
 
-function compareMatches(first, second) {
+export function compareMatches(first, second) {
   return Number(first.confidence === 'likely') - Number(second.confidence === 'likely') ||
     second.matchedFrames - first.matchedFrames || first.averageDistance - second.averageDistance ||
     first.startMs - second.startMs || (first.id ?? 0) - (second.id ?? 0);

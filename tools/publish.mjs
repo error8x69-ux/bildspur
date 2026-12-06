@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -6,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { categories, categoryBits, isPr0Flags } from '../site/pr0-flags.mjs';
 import { cropRowBytes, format, rowBytes } from '../site/fingerprint.mjs';
 import { validateVideoCatalog } from '../site/video-format.mjs';
-import { readIndexBytes, transportName } from '../site/pack-transport.mjs';
+import { packTransportUrl, readIndexBytes } from '../site/pack-transport.mjs';
+import { decodeVideoDelta } from '../site/video-delta.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const branch = 'main';
@@ -109,6 +111,13 @@ async function dispatch(endpoint) {
   throw new Error('GitHub hat pages.yml nach dem Push noch nicht erkannt. Starte den Befehl erneut, sobald der Workflow im Repository sichtbar ist.');
 }
 
+async function verifyPack(response, pack, size) {
+  const buffer = await readIndexBytes(response, size, pack.gzipBytes !== undefined);
+  const bytes = pack.delta ? decodeVideoDelta(buffer) : new Uint8Array(buffer);
+  const digest = createHash('sha256').update(bytes).digest('hex').slice(0, 20);
+  if (pack.file.slice(2, 22) !== digest) throw new Error('Das veröffentlichte Indexpaket ist beschädigt.');
+}
+
 async function verifyPages(url) {
   const base = new URL(url.endsWith('/') ? url : `${url}/`);
   const manifestUrl = new URL('index-data/manifest.json', base);
@@ -130,14 +139,14 @@ async function verifyPages(url) {
         const [worker, videoWorker, index, clipPack] = await Promise.all([
           fetch(new URL('search-worker.mjs', base), { ...options, method: 'HEAD' }),
           fetch(new URL('video-worker.mjs', base), { ...options, method: 'HEAD' }),
-          pack ? fetch(new URL(transportName(pack), manifestUrl), options) : null,
-          videos.count ? fetch(new URL(transportName(videos.packs[0]), videoManifestUrl), options) : null,
+          pack ? fetch(packTransportUrl(pack, manifestUrl), options) : null,
+          videos.count ? fetch(packTransportUrl(videos.packs[0], videoManifestUrl), options) : null,
         ]);
         const scriptsReady = [worker, videoWorker].every(response => response.ok &&
           /(?:java|ecma)script/i.test(response.headers.get('content-type') ?? ''));
         if (scriptsReady && (!index || index.ok) && (!clipPack || clipPack.ok)) {
-          if (index) await readIndexBytes(index, pack.count * (pack.rowBytes ?? rowBytes), pack.gzipBytes !== undefined);
-          if (clipPack) await readIndexBytes(clipPack, videos.packs[0].bytes, videos.packs[0].gzipBytes !== undefined);
+          if (index) await verifyPack(index, pack, pack.count * (pack.rowBytes ?? rowBytes));
+          if (clipPack) await verifyPack(clipPack, videos.packs[0], videos.packs[0].bytes);
           return { catalog: data, videoCount: videos.count };
         }
       }

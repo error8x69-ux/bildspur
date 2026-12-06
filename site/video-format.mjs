@@ -1,17 +1,15 @@
 import { fingerprint } from './fingerprint.mjs';
 import { isPr0Flags } from './pr0-flags.mjs';
-import { validGzipSize, readIndexBytes, transportName } from './pack-transport.mjs';
+import { fetchIndexPack, packTransportUrl, readIndexBytes, validGzipSize, validPackRemote } from './pack-transport.mjs';
+import { decodeVideoDelta, maxVideoFrames, maxVideoPackBytes, sampleMs, validVideo,
+  videoFrameBytes as frameBytes, videoRecordBytes as recordBytes, videoRecords } from './video-delta.mjs';
 
 export const videoFormat = 'bildspur-video-1';
-export const sampleMs = 500;
 export const videoFrameSize = 32;
-export const maxVideoPackBytes = 8 * 1024 ** 2;
+export { maxVideoFrames, maxVideoPackBytes, sampleMs };
 
 const root = new URL('./video-index-data/', import.meta.url);
 const packName = /^v-([0-9a-f]{20})\.bin$/;
-const recordBytes = 12;
-const frameBytes = 8;
-export const maxVideoFrames = Math.floor((maxVideoPackBytes - recordBytes) / frameBytes);
 
 export function videoFrameHash(rgba) {
   if (rgba.length !== videoFrameSize ** 2 * 4) throw new Error('Das Videoframe ist unvollständig.');
@@ -25,11 +23,6 @@ export function videoFrameHash(rgba) {
   const pixels = videoFrameSize ** 2;
   if (squares / pixels - (sum / pixels) ** 2 < 64) return new Uint32Array(2);
   return fingerprint(rgba, videoFrameSize, videoFrameSize).subarray(0, 2);
-}
-
-function validVideo(id, durationMs, frames) {
-  return Number.isInteger(id) && id > 0 && id <= 0xffffffff && Number.isInteger(durationMs) && durationMs > 0 &&
-    durationMs <= sampleMs * (maxVideoFrames + 1) && Number.isInteger(frames) && frames >= 1 && frames <= maxVideoFrames;
 }
 
 export function encodeVideoPack(rows) {
@@ -55,29 +48,25 @@ export function encodeVideoPack(rows) {
 }
 
 export function* iterateVideoPack(view) {
-  for (let offset = 0; offset < view.byteLength;) {
-    if (offset + recordBytes > view.byteLength) throw new Error('Unvollständiges Video-Indexpaket.');
-    const id = view.getUint32(offset, true);
-    const durationMs = view.getUint32(offset + 4, true);
-    const frames = view.getUint32(offset + 8, true);
-    offset += recordBytes;
-    if (!validVideo(id, durationMs, frames) || offset + frames * frameBytes > view.byteLength) {
-      throw new Error('Ungültiger Video-Indexeintrag.');
-    }
+  for (const { id, durationMs, frames, offset } of videoRecords(view)) {
     const hashes = new Uint32Array(frames * 2);
     for (let word = 0; word < hashes.length; word++) {
-      hashes[word] = view.getUint32(offset, true);
-      offset += 4;
+      hashes[word] = view.getUint32(offset + word * 4, true);
     }
     yield { id, durationMs, hashes };
   }
+}
+
+function validVideoTransport(pack) {
+  return validGzipSize(pack, pack.bytes) && validPackRemote(pack, root) &&
+    (pack.delta === undefined || (pack.delta === true && pack.gzipBytes !== undefined));
 }
 
 export function validateVideoCatalog(data) {
   if (data?.format !== videoFormat || data.sampleMs !== sampleMs || !Array.isArray(data.packs) || data.packs.length > 4096 ||
       !data.packs.every(pack => packName.test(pack?.file) && isPr0Flags(pack.flags) && Number.isInteger(pack.count) &&
         pack.count > 0 && Number.isInteger(pack.bytes) && pack.bytes >= pack.count * (recordBytes + frameBytes) &&
-        pack.bytes <= maxVideoPackBytes && validGzipSize(pack, pack.bytes)) ||
+        pack.bytes <= maxVideoPackBytes && validVideoTransport(pack)) ||
       new Set(data.packs.map(pack => pack.file)).size !== data.packs.length ||
       data.packs.reduce((count, pack) => count + pack.count, 0) !== data.count) {
     throw new Error('Der Videoindex hat ein ungültiges Format.');
@@ -93,15 +82,17 @@ export async function loadVideoCatalog() {
 }
 
 async function decodePack(response, pack, compressed = false) {
-  const bytes = await readIndexBytes(response, pack.bytes, compressed);
+  const raw = await readIndexBytes(response, pack.bytes, compressed);
+  const bytes = compressed && pack.delta ? decodeVideoDelta(raw) : new Uint8Array(raw);
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
   const prefix = Array.from(digest.subarray(0, 10), byte => byte.toString(16).padStart(2, '0')).join('');
   if (prefix !== packName.exec(pack.file)?.[1]) throw new Error('Beschädigtes Video-Indexpaket.');
-  return new DataView(bytes);
+  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 }
 
 export async function loadVideoPack(pack) {
-  if (!packName.test(pack?.file)) throw new Error('Ungültiges Video-Indexpaket.');
+  if (!packName.test(pack?.file) || !validVideoTransport(pack)) throw new Error('Ungültiges Video-Indexpaket.');
+  const source = packTransportUrl(pack, root);
   const url = new URL(pack.file, root).href;
   let cache;
   let cacheMode = 'default';
@@ -110,9 +101,7 @@ export async function loadVideoPack(pack) {
     const cached = await cache?.match(url);
     if (cached) return await decodePack(cached, pack);
   } catch { cacheMode = 'reload'; }
-  const response = await fetch(new URL(transportName(pack), root), { cache: cacheMode, signal: AbortSignal.timeout(20000) });
-  if (!response.ok) throw new Error(`Video-Indexpaket fehlt (HTTP ${response.status}).`);
-  const view = await decodePack(response, pack, pack.gzipBytes !== undefined);
+  const view = await fetchIndexPack(source, cacheMode, response => decodePack(response, pack, pack.gzipBytes !== undefined));
   try { await cache?.put(url, new Response(view.buffer)); }
   catch { /* Continue without persistent storage. */ }
   return view;

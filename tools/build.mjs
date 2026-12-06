@@ -6,10 +6,14 @@ import { isPr0Flags, publicFlags } from '../site/pr0-flags.mjs';
 import { cropRowBytes, format, rowBytes } from '../site/fingerprint.mjs';
 import { validateVideoCatalog } from '../site/video-format.mjs';
 import { transportName } from '../site/pack-transport.mjs';
+import { encodeVideoDelta } from '../site/video-delta.mjs';
 
 const project = fileURLToPath(new URL('..', import.meta.url));
 const site = resolve(project, 'site');
 const output = resolve(project, 'dist');
+const args = process.argv.slice(2);
+const distributed = args.length === 1 && args[0] === '--distributed';
+if (args.length && !distributed) throw new Error('Verwendung: node tools/build.mjs [--distributed]');
 if (dirname(output) !== resolve(project) || lstatSync(output, { throwIfNoEntry: false })?.isSymbolicLink()) {
   throw new Error('Ungültiges Ausgabeverzeichnis.');
 }
@@ -50,12 +54,17 @@ for (const pack of videos.packs) {
 rmSync(output, { recursive: true, force: true });
 cpSync(site, output, { recursive: true });
 
-function compressPacks(folder, data) {
+function compressPacks(folder, data, encodeDelta) {
   const path = resolve(output, folder);
   for (const pack of data.packs) {
     const rawPath = resolve(path, pack.file);
     const source = readFileSync(rawPath);
-    const compressed = gzipSync(source);
+    let compressed = gzipSync(source);
+    const delta = encodeDelta && gzipSync(encodeDelta(source));
+    if (delta && delta.length < Math.min(source.length, compressed.length) * .98) {
+      pack.delta = true;
+      compressed = delta;
+    }
     if (compressed.length >= source.length * .98) continue;
     pack.gzipBytes = compressed.length;
     writeFileSync(resolve(path, transportName(pack)), compressed);
@@ -65,11 +74,12 @@ function compressPacks(folder, data) {
 }
 
 compressPacks('index-data', manifest);
-compressPacks('video-index-data', videos);
+compressPacks('video-index-data', videos, encodeVideoDelta);
 const bytes = readdirSync(output, { recursive: true, withFileTypes: true })
   .filter(entry => entry.isFile())
   .reduce((total, entry) => total + statSync(resolve(entry.parentPath, entry.name)).size, 0);
-if (bytes > 1_000_000_000) {
+if (!distributed && bytes > 1_000_000_000) {
   throw new Error('Der vollständige Suchindex überschreitet das 1-GB-Limit von GitHub Pages. Der gesicherte Import bleibt erhalten.');
 }
-console.log(`Statische Website in dist erstellt (${Math.ceil(bytes / 1024 ** 2)} MiB).`);
+const status = distributed ? 'Website und gepackter Index zum Veröffentlichen vorbereitet' : 'Statische Website in dist erstellt';
+console.log(`${status} (${Math.ceil(bytes / 1024 ** 2)} MiB).`);

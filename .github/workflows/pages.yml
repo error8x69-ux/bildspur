@@ -29,6 +29,7 @@ jobs:
       pages: read
     steps:
       - uses: actions/configure-pages@v5
+        id: pages
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -141,7 +142,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CATALOG_MODE: ${{ steps.catalog.outputs.mode }}
         run: bash .github/scripts/catalog-state.sh save "$CATALOG_MODE"
-      - run: npm run build
+      - run: npm run build -- --distributed
+      - name: Indexpakete verteilen und prüfen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BILDSPUR_PAGES_URL: ${{ steps.pages.outputs.base_url }}
+        run: node tools/publish-index.mjs
       - uses: actions/upload-pages-artifact@v4
         with:
           path: dist

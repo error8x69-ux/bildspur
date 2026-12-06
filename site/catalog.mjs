@@ -1,6 +1,6 @@
 import { cropRowBytes, format, rowBytes } from './fingerprint.mjs';
 import { categoryBits, isPr0Flags, matchesCategories, publicFlags } from './pr0-flags.mjs';
-import { readIndexBytes, transportName, validGzipSize } from './pack-transport.mjs';
+import { fetchIndexPack, packTransportUrl, readIndexBytes, validGzipSize, validPackRemote } from './pack-transport.mjs';
 
 const root = new URL('./index-data/', import.meta.url);
 const packName = /^p-([0-9a-f]{20})\.bin$/;
@@ -66,7 +66,7 @@ export async function loadManifest() {
       !manifest.packs.every(pack => packName.test(pack?.file) &&
         (packStride(pack) === rowBytes || (shared && packStride(pack) === cropRowBytes)) &&
         Number.isInteger(pack.count) && pack.count > 0 && pack.count <= (packStride(pack) === cropRowBytes ? 50000 : 250000) &&
-        validGzipSize(pack, packByteLength(pack)) &&
+        pack.delta === undefined && validGzipSize(pack, packByteLength(pack)) && validPackRemote(pack, root) &&
         (shared ? isPr0Flags(pack.flags) : (pack.flags ?? publicFlags) === publicFlags)) ||
       new Set(manifest.packs.map(pack => pack.file)).size !== manifest.packs.length ||
       manifest.packs.reduce((total, pack) => total + pack.count, 0) !== manifest.count) {
@@ -92,7 +92,7 @@ async function readPack(response, pack, compressed = false) {
 }
 
 export async function loadPack(pack) {
-  if (!packName.test(pack.file)) throw new Error('Das Indexpaket hat einen ungültigen Dateinamen.');
+  if (!packName.test(pack.file) || pack.delta !== undefined) throw new Error('Das Indexpaket hat ein unbekanntes Format.');
   const stride = packStride(pack);
   if (stride !== rowBytes && (stride !== cropRowBytes || 'blob' in pack)) {
     throw new Error('Das Indexpaket hat ein unbekanntes Zeilenformat.');
@@ -101,6 +101,7 @@ export async function loadPack(pack) {
     if (!(pack.blob instanceof Blob)) throw new Error('Das persönliche Indexpaket fehlt.');
     return readPack(pack.blob, pack);
   }
+  const source = packTransportUrl(pack, root);
   const url = new URL(pack.file, root).href;
   const cache = await openPackCache();
   let fetchCache = 'default';
@@ -113,9 +114,7 @@ export async function loadPack(pack) {
       fetchCache = 'reload';
     }
   }
-  const response = await fetch(new URL(transportName(pack), root), { cache: fetchCache, signal: AbortSignal.timeout(20000) });
-  if (!response.ok) throw new Error(`Indexdatei fehlt (HTTP ${response.status}).`);
-  const view = await readPack(response, pack, pack.gzipBytes !== undefined);
+  const view = await fetchIndexPack(source, fetchCache, response => readPack(response, pack, pack.gzipBytes !== undefined));
   if (cache) {
     try { await cache.put(url, new Response(view.buffer)); }
     catch { /* The search also works without persistent storage. */ }
