@@ -23,6 +23,10 @@ on:
         description: Archiv nach messbarem Fortschritt automatisch weiter importieren
         type: boolean
         default: true
+      publish_pages:
+        description: Zusätzlich die Website auf GitHub Pages veröffentlichen
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -168,17 +172,20 @@ jobs:
       - name: Website vorbereiten und Indexpakete komprimieren
         run: node tools/build.mjs --distributed
       - name: Indexpakete verteilen und prüfen
+        if: needs.catalog.outputs.ready == 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
           BILDSPUR_PAGES_URL: ${{ steps.pages.outputs.base_url }}
         run: node tools/publish-index.mjs
       - uses: actions/upload-pages-artifact@v4
+        if: github.event_name == 'push' || inputs.publish_pages
         with:
           path: dist
           retention-days: 1
   deploy:
     runs-on: ubuntu-latest
     needs: build
+    if: github.event_name == 'push' || inputs.publish_pages
     permissions:
       pages: write
       id-token: write
@@ -191,10 +198,12 @@ jobs:
 
   continue-archive:
     name: Nächsten Archivlauf einreihen
-    needs: [catalog, deploy]
+    needs: [catalog, build, deploy]
     if: >-
       !cancelled() && needs.catalog.result == 'success' &&
-      needs.catalog.outputs.continue_archive == 'yes'
+      (needs.catalog.outputs.continue_archive == 'yes' ||
+      (inputs.publish_pages && inputs.continue_archive && !inputs.probe_rate &&
+      needs.catalog.outputs.mode == 'shared' && needs.deploy.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

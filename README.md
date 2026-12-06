@@ -16,7 +16,7 @@ GitHub Actions plant den Import alle 15 Minuten. Jeder Lauf setzt am letzten ges
 
 Du kannst Pages auch manuell konfigurieren. Verwende ein öffentliches Repository mit `main` als Standardbranch, richte `BILDSPUR_PR0_SESSION` als Repository-Secret für GitHub Actions ein, wähle unter **Settings → Pages → Build and deployment** die Quelle **GitHub Actions** und starte den Workflow im Tab **Actions**. Ohne gemeinsamen Index und ohne eingerichteten Importzugang stellt der Workflow den SFW-Bestand bereit.
 
-Ein GitHub-Runner übernimmt den pr0gramm-Abruf und sichert den Checkpoint. Der Build exportiert und komprimiert Bild- und Videodaten direkt aus diesem geprüften Stand. Er veröffentlicht die Pakete auf den Datenbranches, bevor er die Website mit den Paketverzeichnissen als einziges Actions-Artefakt an Pages übergibt. Das pr0gramm-Secret wird nur beim Abruf verwendet.
+Ein GitHub-Runner übernimmt den pr0gramm-Abruf und sichert den Checkpoint in einem Release. Der Build exportiert und komprimiert Bild- und Videodaten aus diesem geprüften Stand. Sobald die Datenpakete öffentlich abrufbar und geprüft sind, veröffentlicht er beide Paketverzeichnisse gemeinsam auf dem Datenbranch `bildspur-data-catalog`. Normale Importläufe laden keine Actions-Artefakte hoch. Nur ein Push auf `main` oder die manuelle Option **Zusätzlich die Website auf GitHub Pages veröffentlichen** übergibt die Oberfläche als kleines Paket an Pages. Das pr0gramm-Secret wird nur beim Abruf verwendet.
 
 Ein normaler Archivlauf kann bis zu einer Stunde importieren. Solange der geprüfte Checkpoint beim Archivimport vorankommt, reiht der Workflow nach dem Veröffentlichungsversuch den nächsten Lauf ein. Der 15-Minuten-Zeitplan dient als Rückfall und aktualisiert nach dem historischen Import neuere Posts.
 
@@ -56,7 +56,7 @@ Die Suche prüft automatisch den gesamten veröffentlichten Bild- oder Videobest
 
 Mit **Text kopieren** bei einem Treffer kopierst du den Repost-Text zusammen mit dem Link zum Originalbeitrag.
 
-GitHub Pages liefert die Oberfläche und die Verzeichnisse der Indexpakete. GitHub Actions veröffentlicht die komprimierten Fingerabdrücke auf separaten Datenbranches desselben Repositorys und hinterlegt die geprüften Git-Revisionen in den Verzeichnissen. Damit zählen die Fingerabdrücke nicht zur veröffentlichten Größe der Pages-Website. Die Browser laden Pakete parallel und können sie anhand ihres Inhalts über Veröffentlichungen hinweg wiederverwenden. Der erste vollständige Suchlauf kann mit einem großen Index entsprechend viel Daten übertragen. Die bereits veröffentlichten Pakete bleiben bei einem unterbrochenen Deployment erreichbar.
+GitHub Pages liefert die Oberfläche. Der Browser lädt das gemeinsame Verzeichnis der Bild- und Videopakete vom Datenbranch und greift bei einem Fehler auf den letzten mit der Website veröffentlichten Indexstand zurück. Die Verzeichnisse verweisen auf geprüfte Git-Revisionen mit komprimierten Fingerabdrücken. So kann der Browser Pakete parallel laden und über Veröffentlichungen hinweg wiederverwenden. Der erste vollständige Suchlauf kann mit einem großen Index entsprechend viel Daten übertragen.
 
 ## Videoclips in längeren Uploads finden
 

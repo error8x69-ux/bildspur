@@ -14,6 +14,7 @@ import { gitStore, publishIndex } from '../tools/publish-index.mjs';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex').slice(0, 20);
 const noWait = async () => {};
 const repository = 'demo/bildspur';
+const catalogBranch = 'bildspur-data-catalog';
 
 function fixture(t) {
   const base = resolve(tmpdir());
@@ -48,6 +49,10 @@ function fixture(t) {
           [file, git([`--git-dir=${path}`, 'show', `${revision}:${file}`])])));
         return revision;
       },
+      read(name, revision, file) {
+        assert.equal(refs.get(name), revision);
+        return show(revision, file).toString('utf8');
+      },
       push(name, revision, previous) {
         assert.equal(refs.get(name), previous);
         refs.set(name, revision);
@@ -60,6 +65,7 @@ function fixture(t) {
   }
   let state;
   let cors = true;
+  let catalogCors = true;
   const request = async (url, options) => {
     if (url.hostname === 'demo.github.io') {
       assert.match(url.searchParams.get('publication-check'), /^[a-f0-9-]{36}$/);
@@ -71,10 +77,11 @@ function fixture(t) {
     assert.equal(url.hostname, 'raw.githubusercontent.com');
     assert.equal(options.headers.Origin, 'https://demo.github.io');
     assert.equal(options.credentials, 'omit');
-    const [, owner, repo, revision, directory, file] = url.pathname.split('/');
+    const [, owner, repo, revision, ...path] = url.pathname.split('/');
     assert.equal(`${owner}/${repo}`, repository);
-    return new Response(show(revision, `${directory}/${file}`),
-      { headers: cors ? { 'Access-Control-Allow-Origin': '*' } : {} });
+    const file = path.join('/');
+    return new Response(show(revision, file),
+      { headers: (file === 'catalog.json' ? catalogCors : cors) ? { 'Access-Control-Allow-Origin': '*' } : {} });
   };
   return {
     dist,
@@ -99,6 +106,7 @@ function fixture(t) {
     },
     activate(value) { state = value; },
     refuseBrowserAccess() { cors = false; },
+    setCatalogBrowserAccess(value) { catalogCors = value; },
     revision(branch) { return transportUnavailable ? refs.get(branch) :
       git([`--git-dir=${bare}`, 'rev-parse', `refs/heads/${branch}`]).toString('utf8').trim(); },
     show,
@@ -130,6 +138,12 @@ test('distributed archives publish immutable pack URLs and keep the active data 
   const branch = Object.keys(first.mounts).find(name => name.startsWith('bildspur-data-image-'));
   assert.deepEqual(imagePack.remote, { repository, revision: first.mounts[branch] });
   assert.deepEqual(repo.show(imagePack.remote.revision, `index-data/${imagePack.file}`), Buffer.from(image));
+  const live = JSON.parse(repo.show(repo.revision(catalogBranch), 'catalog.json').toString('utf8'));
+  assert.equal(first.catalogRevision, repo.revision(catalogBranch));
+  assert.equal(live.format, 'bildspur-published-index-1');
+  assert.deepEqual(live.images, JSON.parse(readFileSync(generated[0].manifestFile, 'utf8')));
+  assert.deepEqual(live.videos, JSON.parse(readFileSync(generated[1].manifestFile, 'utf8')));
+  assert.deepEqual(live.storage.mounts, first.mounts);
 
   repo.generate(image, clip);
   assert.deepEqual((await repo.publish()).mounts, first.mounts);
@@ -141,17 +155,41 @@ test('distributed archives publish immutable pack URLs and keep the active data 
   assert.equal(repo.revision(`${branch}-previous`), first.mounts[branch]);
   assert.deepEqual(repo.show(imagePack.remote.revision, `index-data/${imagePack.file}`), Buffer.from(image));
 
-  // An old Pages response must keep both the confirmed and the most recently staged revision.
+  // The older Pages copy remains pinned while the previous two live revisions rotate.
   const next = nextImage(changed);
   repo.generate(next, clip);
   const third = await repo.publish();
-  assert.equal(repo.revision(`${branch}-last`), second.mounts[branch]);
-  assert.equal(repo.revision(`${branch}-previous`), first.mounts[branch]);
+  assert.equal(repo.revision(`${branch}-last`), first.mounts[branch]);
+  assert.equal(repo.revision(`${branch}-previous`), second.mounts[branch]);
+  assert.equal(repo.revision(`${branch}-pages`), first.mounts[branch]);
   repo.activate(second);
   repo.generate(nextImage(next), clip);
   await repo.publish();
-  assert.equal(repo.revision(`${branch}-last`), third.mounts[branch]);
-  assert.equal(repo.revision(`${branch}-previous`), second.mounts[branch]);
+  assert.equal(repo.revision(`${branch}-last`), second.mounts[branch]);
+  assert.equal(repo.revision(`${branch}-previous`), third.mounts[branch]);
+  assert.equal(repo.revision(`${branch}-pages`), second.mounts[branch]);
+});
+
+test('a failed directory check keeps the last live index and a retry rechecks the staged directory', async t => {
+  const repo = fixture(t);
+  const image = new Uint8Array(rowBytes * 8);
+  repo.generate(image, clip);
+  const first = await repo.publish();
+  const next = nextImage(image);
+  const files = repo.generate(next, clip);
+  repo.setCatalogBrowserAccess(false);
+  await assert.rejects(repo.publish(), /bildspur-data-catalog.*Browserzugriff/);
+  assert.equal(repo.revision(catalogBranch), first.catalogRevision);
+  const staged = repo.revision(`${catalogBranch}-staged`);
+  assert.notEqual(staged, first.catalogRevision);
+  assert.ok(files.every(({ file }) => existsSync(file)));
+  await assert.rejects(repo.publish(), /bildspur-data-catalog.*Browserzugriff/);
+  assert.equal(repo.revision(catalogBranch), first.catalogRevision);
+
+  repo.setCatalogBrowserAccess(true);
+  const second = await repo.publish();
+  assert.equal(second.catalogRevision, staged);
+  assert.equal(repo.revision(catalogBranch), staged);
 });
 
 test('a remote package without browser CORS leaves the local export intact', async t => {

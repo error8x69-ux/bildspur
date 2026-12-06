@@ -1,7 +1,8 @@
-import { isSharedCatalog, loadManifest, packByteLength, packsForPost, pr0PostId, prunePackCache } from './catalog.mjs';
+import { isSharedCatalog, packByteLength, packsForPost, pr0PostId, prunePackCache } from './catalog.mjs';
 import { archiveCoverageStatus } from './coverage.mjs';
 import { categories, categoryBits } from './pr0-flags.mjs';
-import { findVideoByPostId, loadVideoCatalog } from './video-format.mjs';
+import { createIndexSource } from './published-index.mjs';
+import { findVideoByPostId } from './video-format.mjs';
 import { downloadVideo, isVideoFile, isVideoUrl, videoQuery, videoSamplePlan } from './video-input.mjs';
 
 const $ = id => document.getElementById(id);
@@ -14,6 +15,7 @@ const drop = $('drop');
 const pr0MediaHost = /^(?:img|vid(?:-(?:hot|warm|cool|cold|freeze))?)\.(?:pr0\.app|pr0gramm\.com)$/;
 const amount = new Intl.NumberFormat('de-DE');
 const calendar = new Intl.DateTimeFormat('de-DE', { timeZone: 'UTC' });
+const indexSource = createIndexSource();
 let catalog;
 let manifestReady;
 let catalogUnavailable = false;
@@ -74,7 +76,7 @@ function describeIndex() {
 
 function getVideoCatalog() {
   if (videoCatalog) return Promise.resolve(videoCatalog);
-  videoManifestReady ??= loadVideoCatalog().then(index => {
+  videoManifestReady ??= indexSource.videos().then(index => {
     videoCatalog = index;
     videoCatalogUnavailable = false;
     describeIndex();
@@ -89,7 +91,7 @@ function getVideoCatalog() {
 
 function getCatalog() {
   if (catalog) return Promise.resolve(catalog);
-  manifestReady ??= loadManifest().then(index => {
+  manifestReady ??= indexSource.images().then(index => {
     catalog = index;
     catalogUnavailable = false;
     describeIndex();

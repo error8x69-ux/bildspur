@@ -58,23 +58,26 @@ export function selectPersonalPacks(manifest, selection) {
   return selectPacks(manifest, false, selection);
 }
 
-export async function loadManifest() {
-  const response = await fetch(new URL('manifest.json', root), { cache: 'no-cache', signal: AbortSignal.timeout(8000) });
-  if (!response.ok) throw new Error(`Index nicht erreichbar (HTTP ${response.status}).`);
-  const manifest = await response.json();
+export function validateImageCatalog(manifest, indexRoot = root) {
   const shared = isSharedCatalog(manifest);
   if (manifest?.format !== format || !validArchiveFrontier(manifest.coverage) ||
       !Array.isArray(manifest.packs) || manifest.packs.length > (shared ? 4096 : 1200) ||
       !manifest.packs.every(pack => packName.test(pack?.file) &&
         (packStride(pack) === rowBytes || (shared && packStride(pack) === cropRowBytes)) &&
         Number.isInteger(pack.count) && pack.count > 0 && pack.count <= (packStride(pack) === cropRowBytes ? 50000 : 250000) &&
-        pack.delta === undefined && validGzipSize(pack, packByteLength(pack)) && validPackRemote(pack, root) &&
+        pack.delta === undefined && validGzipSize(pack, packByteLength(pack)) && validPackRemote(pack, indexRoot) &&
         (shared ? isPr0Flags(pack.flags) : (pack.flags ?? publicFlags) === publicFlags)) ||
       new Set(manifest.packs.map(pack => pack.file)).size !== manifest.packs.length ||
       manifest.packs.reduce((total, pack) => total + pack.count, 0) !== manifest.count) {
     throw new Error('Der Index hat ein unbekanntes Format.');
   }
   return manifest;
+}
+
+export async function loadManifest({ request = fetch, indexRoot = root } = {}) {
+  const response = await request(new URL('manifest.json', indexRoot), { cache: 'no-cache', signal: AbortSignal.timeout(8000) });
+  if (!response.ok) throw new Error(`Index nicht erreichbar (HTTP ${response.status}).`);
+  return validateImageCatalog(await response.json(), indexRoot);
 }
 
 async function openPackCache() {

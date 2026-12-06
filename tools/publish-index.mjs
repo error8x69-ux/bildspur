@@ -13,6 +13,10 @@ import { validateVideoCatalog } from '../site/video-format.mjs';
 const project = fileURLToPath(new URL('../', import.meta.url));
 const storageFile = 'storage-state.json';
 const storageFormat = 'bildspur-raw-index-1';
+const catalogBranch = 'bildspur-data-catalog';
+const stagedCatalogBranch = `${catalogBranch}-staged`;
+const catalogFile = 'catalog.json';
+const catalogFormat = 'bildspur-published-index-1';
 const shardLimit = 320 * 1024 ** 2;
 const pageLimit = 1_000_000_000;
 const branchPrefix = 'refs/heads/';
@@ -136,6 +140,10 @@ export function gitStore(path, remote) {
       // Reusing the same tree also reuses its commit and raw URLs.
       return run(['commit-tree', tree, '-m', 'Bildspur-Indexpakete'], 'Indexrevision erzeugen');
     },
+    read(name, revision, file) {
+      run(['fetch', '--depth=1', '--no-tags', remote, `${branchPrefix}${name}`], 'veröffentlichten Indexstand laden');
+      return run(['show', `${revision}:${file}`], 'veröffentlichten Indexstand lesen');
+    },
     retain(source, target, revision, previous) {
       run(['fetch', '--depth=1', '--no-tags', remote, `${branchPrefix}${source}`], 'aktuelle Revision zur Sicherung lesen');
       this.push(target, revision, previous);
@@ -171,7 +179,10 @@ async function deployedMounts(site, repository, request) {
     return {};
   }
   if (!response.ok) throw new Error(`Der aktuell veröffentlichte Indexzustand ist nicht erreichbar (HTTP ${response.status}).`);
-  const state = await response.json();
+  return storageMounts(await response.json(), repository);
+}
+
+function storageMounts(state, repository) {
   if (state?.format !== storageFormat || typeof state.repository !== 'string' ||
       state.repository.toLowerCase() !== repository.toLowerCase() ||
       !state.mounts || Array.isArray(state.mounts) || typeof state.mounts !== 'object' ||
@@ -181,27 +192,31 @@ async function deployedMounts(site, repository, request) {
   return state.mounts;
 }
 
-function retainPublishedAndRecent(git, refs, name, live) {
-  const previous = `${name}-previous`;
-  const last = `${name}-last`;
-  const head = refs.get(name);
-  const recent = refs.get(last);
-  const backup = refs.get(previous);
-  if (!head || backup === head || recent === head) return;
-  // Keep the recently deployed revision reachable even when Pages still returns an older manifest.
-  if (head === live) {
-    git.retain(name, previous, head, backup);
-    return;
-  }
-  if (live && live === recent && live !== backup) {
-    git.retain(last, previous, live, backup);
-  }
-  git.retain(name, last, head, recent);
+function revisionRef(refs, name, revision) {
+  return [name, `${name}-pages`, `${name}-previous`, `${name}-last`].find(ref => refs.get(ref) === revision);
 }
 
-async function verifyShard(file, repository, revision, site, request, wait) {
-  const root = new URL(`${file.path.split('/')[0]}/`, site);
-  const url = packTransportUrl({ ...file.pack, remote: { repository, revision } }, root);
+function retainPagesRevision(git, refs, name, revision) {
+  const fallback = `${name}-pages`;
+  const previous = refs.get(fallback);
+  if (revision && revision !== previous) git.retain(revisionRef(refs, name, revision), fallback, revision, previous);
+}
+
+function retainRollingRevisions(git, refs, name, live) {
+  const previous = `${name}-previous`;
+  const last = `${name}-last`;
+  const backup = refs.get(previous);
+  if (!live || live === backup) return;
+  const source = revisionRef(refs, name, live);
+  const recent = refs.get(last);
+  // Keep the prior live revision for browsers that loaded the preceding directory.
+  if (backup && source !== last && recent !== backup) {
+    git.retain(previous, last, backup, recent);
+  }
+  git.retain(source, previous, live, backup);
+}
+
+async function verifyRemote(url, site, request, wait, check, description) {
   for (let attempt = 0; attempt < 8; attempt++) {
     try {
       const response = await request(url, {
@@ -211,13 +226,37 @@ async function verifyShard(file, repository, revision, site, request, wait) {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const allowed = response.headers.get('access-control-allow-origin');
       if (allowed !== '*' && allowed !== site.origin) throw new Error('Browserzugriff vom Pages-Ursprung fehlt');
-      await checkPack(response, file);
+      await check(response);
       return;
     } catch (error) {
-      if (attempt === 7) throw new Error(`Rohdaten für ${file.shard} sind nicht abrufbar: ${error.message}.`);
+      if (attempt === 7) throw new Error(`Rohdaten für ${description} sind nicht abrufbar: ${error.message}.`);
       await wait(3000);
     }
   }
+}
+
+function verifyShard(file, repository, revision, site, request, wait) {
+  const root = new URL(`${file.path.split('/')[0]}/`, site);
+  const url = packTransportUrl({ ...file.pack, remote: { repository, revision } }, root);
+  return verifyRemote(url, site, request, wait, response => checkPack(response, file), file.shard);
+}
+
+async function publishCatalog(git, refs, scratch, state, images, videos, site, request, wait) {
+  const file = resolve(scratch, catalogFile);
+  const content = `${JSON.stringify({ format: catalogFormat, images, videos, storage: state })}\n`;
+  writeFileSync(file, content);
+  const revision = git.prepare(catalogBranch, [{ file, path: catalogFile }]);
+  const previous = refs.get(catalogBranch);
+  if (revision !== previous) {
+    const url = new URL(`https://raw.githubusercontent.com/${state.repository}/${revision}/${catalogFile}`);
+    const staged = refs.get(stagedCatalogBranch);
+    if (revision !== staged) git.push(stagedCatalogBranch, revision, staged);
+    await verifyRemote(url, site, request, wait, async response => {
+      if (await response.text() !== content) throw new Error('Das öffentliche Indexverzeichnis hat sich verändert');
+    }, catalogBranch);
+    git.push(catalogBranch, revision, previous);
+  }
+  return revision;
 }
 
 export async function publishIndex({
@@ -236,17 +275,28 @@ export async function publishIndex({
   const files = built.flatMap(catalog => catalog.files);
   const shards = collectShards(files);
   const mounts = {};
+  const base = resolve(tmpdir());
+  const scratch = shards.size ? mkdtempSync(join(base, 'bildspur-index-')) : undefined;
+  let git;
+  let refs;
+  let catalogRevision;
 
-  if (shards.size) {
-    for (const file of files) await checkPack(new Response(readFileSync(file.file)), file);
-    const active = await deployedMounts(pages, repository, request);
-    const base = resolve(tmpdir());
-    const scratch = mkdtempSync(join(base, 'bildspur-index-'));
-    try {
+  try {
+    if (scratch) {
+      for (const file of files) await checkPack(new Response(readFileSync(file.file)), file);
+      const active = await deployedMounts(pages, repository, request);
       const remote = `https://github.com/${repository}.git`;
-      const refs = makeStore(resolve(scratch, 'refs.git'), remote).refs();
-      for (const [name, revision] of Object.entries(active)) {
-        if (![refs.get(name), refs.get(`${name}-previous`), refs.get(`${name}-last`)].includes(revision)) {
+      git = makeStore(resolve(scratch, 'refs.git'), remote);
+      refs = git.refs();
+      const previousCatalog = refs.get(catalogBranch);
+      let live = active;
+      if (previousCatalog) {
+        const snapshot = JSON.parse(git.read(catalogBranch, previousCatalog, catalogFile));
+        if (snapshot?.format !== catalogFormat) throw new Error('Das veröffentlichte Indexverzeichnis ist ungültig.');
+        live = storageMounts(snapshot.storage, repository);
+      }
+      for (const [name, revision] of [...Object.entries(active), ...Object.entries(live)]) {
+        if (!revisionRef(refs, name, revision)) {
           throw new Error(`Die veröffentlichte Indexrevision ${name} ist im Daten-Repository nicht gesichert.`);
         }
       }
@@ -257,7 +307,8 @@ export async function publishIndex({
           const revision = git.prepare(name, shard.files);
           const head = refs.get(name);
           if (head !== revision) {
-            retainPublishedAndRecent(git, refs, name, active[name]);
+            retainPagesRevision(git, refs, name, active[name]);
+            retainRollingRevisions(git, refs, name, live[name]);
             git.push(name, revision, head);
           }
           mounts[name] = revision;
@@ -269,28 +320,32 @@ export async function publishIndex({
         const smallest = shardFiles.reduce((first, second) => first.bytes <= second.bytes ? first : second);
         return verifyShard(smallest, repository, mounts[smallest.shard], pages, request, wait);
       }));
-    } finally {
-      removeTemporaryDirectory(scratch, base, 'bildspur-index-');
     }
-  }
 
-  const state = { format: storageFormat, repository, mounts };
-  for (const file of files) file.pack.remote = { repository, revision: mounts[file.shard] };
-  const writes = [
-    ...built.map(({ manifestPath, manifest }) => [manifestPath, manifest]),
-    [resolve(dist, storageFile), state],
-  ];
-  const packagePaths = new Set(files.map(file => relative(dist, file.file)));
-  const bytes = readdirSync(dist, { recursive: true, withFileTypes: true })
-    .filter(entry => entry.isFile())
-    .reduce((total, entry) => {
-      const path = resolve(entry.parentPath, entry.name);
-      return packagePaths.has(relative(dist, path)) ? total : total + lstatSync(path).size;
-    }, 0) + writes.reduce((total, [, content]) => total + Buffer.byteLength(JSON.stringify(content)) + 1, 0);
-  if (bytes > pageLimit) throw new Error('Die statische Ausgabe überschreitet das 1-GB-Limit von GitHub Pages.');
-  for (const [path, content] of writes) writeFileSync(path, `${JSON.stringify(content)}\n`);
-  for (const file of files) unlinkSync(file.file);
-  return { ...state, count: files.length, bytes: files.reduce((total, file) => total + file.bytes, 0) };
+    const state = { format: storageFormat, repository, mounts };
+    for (const file of files) file.pack.remote = { repository, revision: mounts[file.shard] };
+    const writes = [
+      ...built.map(({ manifestPath, manifest }) => [manifestPath, manifest]),
+      [resolve(dist, storageFile), state],
+    ];
+    const packagePaths = new Set(files.map(file => relative(dist, file.file)));
+    const bytes = readdirSync(dist, { recursive: true, withFileTypes: true })
+      .filter(entry => entry.isFile())
+      .reduce((total, entry) => {
+        const path = resolve(entry.parentPath, entry.name);
+        return packagePaths.has(relative(dist, path)) ? total : total + lstatSync(path).size;
+      }, 0) + writes.reduce((total, [, content]) => total + Buffer.byteLength(JSON.stringify(content)) + 1, 0);
+    if (bytes > pageLimit) throw new Error('Die statische Ausgabe überschreitet das 1-GB-Limit von GitHub Pages.');
+    if (git) {
+      catalogRevision = await publishCatalog(git, refs, scratch, state,
+        built[0].manifest, built[1].manifest, pages, request, wait);
+    }
+    for (const [path, content] of writes) writeFileSync(path, `${JSON.stringify(content)}\n`);
+    for (const file of files) unlinkSync(file.file);
+    return { ...state, catalogRevision, count: files.length, bytes: files.reduce((total, file) => total + file.bytes, 0) };
+  } finally {
+    if (scratch) removeTemporaryDirectory(scratch, base, 'bildspur-index-');
+  }
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
@@ -302,6 +357,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       site: process.env.BILDSPUR_PAGES_URL,
     });
     console.log(`${result.count} Indexpakete (${result.bytes} Bytes) in ${Object.keys(result.mounts).length} Datenzweigen geprüft.`);
+    if (result.catalogRevision) console.log(`Veröffentlichtes Indexverzeichnis: ${result.catalogRevision}`);
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

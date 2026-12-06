@@ -1,4 +1,4 @@
-const rawOrigin = 'https://raw.githubusercontent.com';
+export const rawOrigin = 'https://raw.githubusercontent.com';
 const repositoryName = /^([a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?)\/((?!\.{1,2}$)[a-z0-9_.-]{1,100})$/i;
 const commitHash = /^[a-f0-9]{40}$/;
 const indexDirectory = /\/(index-data|video-index-data)\/$/;
@@ -14,24 +14,28 @@ export function transportName(pack) {
   return pack.gzipBytes === undefined ? pack.file : `${pack.file}.gz`;
 }
 
+export function pagesRepository(site) {
+  const root = new URL('.', site);
+  const suffix = '.github.io';
+  if (root.protocol !== 'https:' || root.port || root.username || root.password || !root.hostname.endsWith(suffix)) return;
+  const owner = root.hostname.slice(0, -suffix.length);
+  const project = root.pathname === '/' ? root.hostname : root.pathname.slice(1, -1);
+  const repository = `${owner}/${project}`;
+  if (repositoryName.test(repository)) return repository.toLowerCase();
+}
+
 export function validPackRemote(pack, localRoot) {
   const remote = pack?.remote;
   if (remote === undefined) return true;
   if (typeof remote?.repository !== 'string' || typeof remote.revision !== 'string' || !commitHash.test(remote.revision)) return false;
-  const repository = repositoryName.exec(remote.repository);
-  if (!repository) return false;
+  if (!repositoryName.test(remote.repository)) return false;
 
   const root = new URL('.', localRoot);
-  const directory = indexDirectory.exec(root.pathname);
-  if (!directory || root.username || root.password) return false;
+  if (!indexDirectory.test(root.pathname) || root.username || root.password) return false;
   if (root.protocol === 'file:' || ((root.protocol === 'http:' || root.protocol === 'https:') && localHosts.has(root.hostname))) {
     return true;
   }
-  const [, owner, project] = repository;
-  const pageOwner = owner.toLowerCase();
-  if (root.protocol !== 'https:' || root.port || root.hostname !== `${pageOwner}.github.io`) return false;
-  const projectPath = root.pathname.slice(0, directory.index).toLowerCase();
-  return projectPath === `/${project.toLowerCase()}` || (!projectPath && project.toLowerCase() === `${pageOwner}.github.io`);
+  return pagesRepository(new URL('../', root)) === remote.repository.toLowerCase();
 }
 
 export function packTransportUrl(pack, localRoot) {

@@ -58,17 +58,17 @@ export function* iterateVideoPack(view) {
   }
 }
 
-function validVideoTransport(pack) {
-  return validGzipSize(pack, pack.bytes) && validPackRemote(pack, root) &&
+function validVideoTransport(pack, indexRoot = root) {
+  return validGzipSize(pack, pack.bytes) && validPackRemote(pack, indexRoot) &&
     (pack.delta === undefined || (pack.delta === true && pack.gzipBytes !== undefined));
 }
 
-export function validateVideoCatalog(data) {
+export function validateVideoCatalog(data, indexRoot = root) {
   if (data?.format !== videoFormat || data.sampleMs !== sampleMs || !validArchiveFrontier(data.coverage) ||
       !Array.isArray(data.packs) || data.packs.length > 4096 ||
       !data.packs.every(pack => packName.test(pack?.file) && isPr0Flags(pack.flags) && Number.isInteger(pack.count) &&
         pack.count > 0 && Number.isInteger(pack.bytes) && pack.bytes >= pack.count * (recordBytes + frameBytes) &&
-        pack.bytes <= maxVideoPackBytes && validVideoTransport(pack)) ||
+        pack.bytes <= maxVideoPackBytes && validVideoTransport(pack, indexRoot)) ||
       new Set(data.packs.map(pack => pack.file)).size !== data.packs.length ||
       data.packs.reduce((count, pack) => count + pack.count, 0) !== data.count) {
     throw new Error('Der Videoindex hat ein ungültiges Format.');
@@ -76,11 +76,11 @@ export function validateVideoCatalog(data) {
   return data;
 }
 
-export async function loadVideoCatalog() {
-  const response = await fetch(new URL('manifest.json', root), { cache: 'no-cache', signal: AbortSignal.timeout(8000) });
+export async function loadVideoCatalog({ request = fetch, indexRoot = root } = {}) {
+  const response = await request(new URL('manifest.json', indexRoot), { cache: 'no-cache', signal: AbortSignal.timeout(8000) });
   if (response.status === 404) return { format: videoFormat, sampleMs, count: 0, packs: [] };
   if (!response.ok) throw new Error(`Videoindex nicht erreichbar (HTTP ${response.status}).`);
-  return validateVideoCatalog(await response.json());
+  return validateVideoCatalog(await response.json(), indexRoot);
 }
 
 async function decodePack(response, pack, compressed = false) {
