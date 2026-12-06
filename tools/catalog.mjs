@@ -10,6 +10,7 @@ import { ageRestrictedFlags, allFlags, isPr0Flags, publicFlags } from '../site/p
 import { fingerprintsForIndexCrops } from '../site/query-variants.mjs';
 import { encodeVideoPack, maxVideoFrames, maxVideoPackBytes, sampleMs, validateVideoCatalog, videoFormat } from '../site/video-format.mjs';
 import { ArchivePausedError, atArchiveDispatch, createArchiveFetch } from './archive-pacer.mjs';
+import { archiveRateProbeSeconds, createArchiveRateProbe } from './archive-rate-probe.mjs';
 import { expandArchiveSectionPlan } from './archive-section-plan.mjs';
 import { requireVideoTools, sampleVideo } from './video-import.mjs';
 
@@ -1404,24 +1405,46 @@ async function importArchiveImages(db, { access, decode, deadline, pages, report
 
 export async function runArchiveImport(db, {
   session, decode, pages, seconds, videoPages = 100, archiveWorkers = archiveSectionCount, request = fetch, report = console.log,
+  probeRate = false,
 }) {
-  const deadline = AbortSignal.timeout(seconds * 1000);
+  const probe = probeRate ? createArchiveRateProbe({ request, report }) : undefined;
+  const probeStop = probe && new AbortController();
+  const verificationDeadline = AbortSignal.timeout((probe ? 60 : seconds) * 1000);
   const logPause = resumeAt => report(`pr0gramm-Import pausiert bis ${new Date(resumeAt).toISOString()}.`);
   const getResumeAt = () => catalogImportResumeAt(db);
-  if (getResumeAt() > Date.now()) {
-    logPause(getResumeAt());
-    return;
-  }
-  const access = createPersonalAccess(session, createArchiveFetch({
-    request, getResumeAt, onRateLimit: header => pauseImageWorker(db, header, Date.now()),
-  }));
-  try { await access.verify(deadline); }
-  catch (error) {
-    if (getResumeAt() > Date.now()) { logPause(getResumeAt()); return; }
-    if (deadline.aborted) return;
-    throw error;
-  }
+  try {
+    if (getResumeAt() > Date.now()) {
+      logPause(getResumeAt());
+      return;
+    }
+    const access = createPersonalAccess(session, createArchiveFetch({
+      request: probe?.request ?? request, intervalMs: probe?.intervalMs, getResumeAt,
+      onRateLimit(header) {
+        pauseImageWorker(db, header, Date.now());
+        probeStop?.abort(new ArchivePausedError(getResumeAt()));
+      },
+    }));
+    try { await access.verify(verificationDeadline); }
+    catch (error) {
+      if (getResumeAt() > Date.now()) { logPause(getResumeAt()); return; }
+      if (verificationDeadline.aborted) return;
+      throw error;
+    }
 
+    probe?.start();
+    const importSeconds = probe ? archiveRateProbeSeconds : seconds;
+    const deadline = probe
+      ? AbortSignal.any([probeStop.signal, AbortSignal.timeout(importSeconds * 1000)])
+      : verificationDeadline;
+    await runArchiveCrawlers(db, { access, decode, deadline, pages, seconds: importSeconds, videoPages, archiveWorkers, report });
+    if (getResumeAt() > Date.now()) logPause(getResumeAt());
+    if (deadline.reason?.name === 'TimeoutError') report('Zeitbudget erreicht. Der nächste Lauf setzt am gespeicherten Stand fort.');
+  } finally {
+    probe?.finish();
+  }
+}
+
+async function runArchiveCrawlers(db, { access, decode, deadline, pages, seconds, videoPages, archiveWorkers, report }) {
   const plan = pages ? planArchiveSections(db, archiveWorkers) : { sections: [] };
   report(`${2 + plan.sections.length} Archivcrawler für ältere, mittlere und neuere Beiträge. Vier Videocrawler indexieren parallel.`);
   const videoJobs = new EventTarget();
@@ -1447,11 +1470,9 @@ export async function runArchiveImport(db, {
   const outcomes = [...crawlOutcomes, ...videoOutcomes];
   const names = ['Archivimport neu → alt', ...(pages ? ascending.map(entry => entry.label) : []), 'Videoimport'];
   for (const [index, outcome] of outcomes.entries()) {
-    if (outcome.status !== 'rejected' || outcome.reason instanceof ArchivePausedError || deadline.aborted || getResumeAt() > Date.now()) continue;
+    if (outcome.status !== 'rejected' || outcome.reason instanceof ArchivePausedError || deadline.aborted || catalogImportResumeAt(db) > Date.now()) continue;
     report(`::warning::${names[index]} unterbrochen. ${outcome.reason.message}`);
   }
-  if (getResumeAt() > Date.now()) logPause(getResumeAt());
-  if (deadline.aborted) report('Zeitbudget erreicht. Der nächste Lauf setzt am gespeicherten Stand fort.');
 }
 
 async function main() {
@@ -1465,9 +1486,11 @@ async function main() {
   let personal = false;
   let shared = false;
   let cookieStdin = false;
+  let probeRate = false;
   let medium;
   for (let i = 0; i < args.length; i++) {
     if (action === 'scan' && args[i] === '--refresh') refresh = true;
+    else if (archive && args[i] === '--probe-rate') probeRate = true;
     else if (imports && args[i] === '--pages') pages = Number(args[++i]);
     else if (imports && args[i] === '--seconds') seconds = Number(args[++i]);
     else if (args[i] === '--all-categories') personal = true;
@@ -1538,7 +1561,7 @@ async function main() {
     const decode = bytes => sharp(bytes, { limitInputPixels: maxPixels }).autoOrient()
       .toColorspace('srgb').ensureAlpha().raw().toBuffer({ resolveWithObject: true });
     if (archive) {
-      await runArchiveImport(db, { session, decode, pages, seconds });
+      await runArchiveImport(db, { session, decode, pages, seconds, probeRate });
       return;
     }
     try { await access?.verify(deadline); }

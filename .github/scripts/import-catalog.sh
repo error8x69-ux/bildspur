@@ -7,6 +7,12 @@ export -n bildspur_session
 unset BILDSPUR_PR0_SESSION
 
 mode=${CATALOG_MODE:-sfw}
+event=${GITHUB_EVENT_NAME:-workflow_dispatch}
+rate_probe=${RATE_PROBE:-false}
+if [[ "$rate_probe" == true && ( "$event" != workflow_dispatch || "$mode" != shared || -z "$bildspur_session" ) ]]; then
+  echo 'Der Importtempo-Test benötigt einen manuellen Lauf mit eingerichteter gemeinsamer pr0gramm-Sitzung.' >&2
+  exit 1
+fi
 db=data/bildspur.sqlite
 if [[ "$mode" == shared ]]; then
   db=data/bildspur-shared.sqlite
@@ -16,7 +22,6 @@ if [[ "$mode" == shared ]]; then
   fi
 fi
 
-event=${GITHUB_EVENT_NAME:-workflow_dispatch}
 pages=${HISTORY_PAGES:-}
 video_seconds=${VIDEO_SECONDS:-2200}
 if [[ -n "$pages" && ! "$pages" =~ ^(0|[1-9][0-9]?|100)$ ]]; then
@@ -43,7 +48,17 @@ plan=$(node tools/import-plan.mjs "$db")
 read -r first image_state resume_at <<< "$plan"
 if [[ "$first" == paused ]]; then
   printf 'pr0gramm-Import pausiert bis %s.\n' "$resume_at"
-  exit 0
+  if [[ "$rate_probe" != true ]]; then exit 0; fi
+  resume_seconds=$(date -u -d "$resume_at" +%s)
+  wait_seconds=$((resume_seconds - $(date -u +%s) + 1))
+  if (( wait_seconds > 3660 )); then
+    echo 'Die vorgegebene Wartezeit überschreitet das Zeitbudget des Importtempo-Tests.' >&2
+    exit 1
+  fi
+  if (( wait_seconds > 0 )); then
+    echo 'Der Importtempo-Test startet nach Ablauf der Wartezeit.'
+    sleep "$wait_seconds"
+  fi
 fi
 if [[ "$image_state" == initial && "$pages" == 0 ]]; then pages=24; fi
 
@@ -68,7 +83,9 @@ images() {
 }
 
 if [[ "$mode" == shared && "$event" != push ]]; then
-  if ! catalog archive --pages "$pages" --seconds "$video_seconds"; then
+  if [[ "$rate_probe" == true ]]; then
+    catalog archive --pages "$pages" --probe-rate
+  elif ! catalog archive --pages "$pages" --seconds "$video_seconds"; then
     echo '::warning::Archivimport unterbrochen. Der nächste Lauf setzt am gespeicherten Stand fort.'
   fi
 else

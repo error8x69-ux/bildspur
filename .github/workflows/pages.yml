@@ -15,6 +15,10 @@ on:
         description: Zeitbudget für den parallelen Archivimport in Sekunden (1-2200)
         type: number
         default: 2200
+      probe_rate:
+        description: Importtempo nach einer etwaigen Pause bei 2 und 3 Anfragen pro Sekunde messen
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -28,7 +32,7 @@ jobs:
     name: Pr0-Archiv importieren
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 70
+    timeout-minutes: ${{ inputs.probe_rate && 105 || 70 }}
     permissions:
       contents: write
     outputs:
@@ -70,6 +74,7 @@ jobs:
         env:
           HISTORY_PAGES: ${{ inputs.history_pages }}
           VIDEO_SECONDS: ${{ inputs.video_seconds }}
+          RATE_PROBE: ${{ inputs.probe_rate }}
           CATALOG_MODE: ${{ steps.catalog.outputs.mode }}
           BILDSPUR_PR0_SESSION: ${{ secrets.BILDSPUR_PR0_SESSION }}
         run: bash .github/scripts/import-catalog.sh

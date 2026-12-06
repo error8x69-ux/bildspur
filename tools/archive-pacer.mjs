@@ -20,8 +20,14 @@ export function createArchiveFetch({
   request = fetch, getResumeAt, onRateLimit, intervalMs = 250, now = Date.now,
   clock = () => performance.now(), sleep = (ms, signal) => wait(ms, undefined, { signal }),
 }) {
-  if (!Number.isFinite(intervalMs) || intervalMs < 0) throw new RangeError('Ungültiger Anfrageabstand.');
-  let nextStart = -Infinity;
+  const getInterval = typeof intervalMs === 'function' ? intervalMs : () => intervalMs;
+  function interval() {
+    const ms = getInterval();
+    if (!Number.isFinite(ms) || ms < 0) throw new RangeError('Ungültiger Anfrageabstand.');
+    return ms;
+  }
+  interval();
+  let lastStart = -Infinity;
   let tail = Promise.resolve();
 
   const enqueue = (signal, start) => new Promise((resolve, reject) => {
@@ -34,13 +40,13 @@ export function createArchiveFetch({
         signal?.throwIfAborted();
         const resumeAt = getResumeAt();
         if (resumeAt > now()) throw new ArchivePausedError(resumeAt);
-        const remaining = nextStart - clock();
+        const remaining = lastStart + interval() - clock();
         if (remaining <= 0) break;
         await sleep(Math.ceil(remaining), signal);
       }
 
       stopListening();
-      nextStart = clock() + intervalMs;
+      lastStart = clock();
       // Only request starts are serialized. The next slot does not wait for this response.
       Promise.resolve(start()).then(response => {
         if (response.status === 429) onRateLimit(response.headers.get('retry-after'));
