@@ -76,6 +76,7 @@ function validVideoTransport(pack, indexRoot = root) {
 
 export function validateVideoCatalog(data, indexRoot = root) {
   if (data?.format !== videoFormat || data.sampleMs !== sampleMs || !validArchiveFrontier(data.coverage) ||
+      !validArchiveFrontier(data.sfwCoverage) ||
       !Array.isArray(data.packs) || data.packs.length > 4096 ||
       !data.packs.every(pack => packName.test(pack?.file) && isPr0Flags(pack.flags) && Number.isInteger(pack.count) &&
         pack.count > 0 && Number.isInteger(pack.bytes) && pack.bytes >= pack.count * (recordBytes + frameBytes) &&

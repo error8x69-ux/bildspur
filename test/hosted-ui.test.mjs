@@ -62,10 +62,14 @@ test('the only search form sends every published pack of the detected media type
   t.mock.method(globalThis, 'fetch', async url => {
     const path = new URL(url).pathname;
     if (path.endsWith('/index-data/manifest.json')) {
-      return Response.json({ format, audience: 'shared', count: images.length, packs: images });
+      return Response.json({ format, audience: 'shared', count: images.length, packs: images,
+        coverage: { historyComplete: false, oldestId: 41 },
+        sfwCoverage: { historyComplete: false, oldestFirstThroughId: 23, oldestId: 40 },
+        indexedOldestAt: '2021-01-01T00:00:00Z', indexedNewestAt: '2026-01-01T00:00:00Z' });
     }
     if (path.endsWith('/video-index-data/manifest.json')) {
-      return Response.json({ format: videoFormat, sampleMs, count: videos.length, packs: videos });
+      return Response.json({ format: videoFormat, sampleMs, count: videos.length, packs: videos,
+        coverage: { historyComplete: false }, sfwCoverage: { historyComplete: true } });
     }
     const pack = assets.get(path.split('/').at(-1));
     assert.ok(pack, path);
@@ -95,6 +99,8 @@ test('the only search form sends every published pack of the detected media type
   const image = await submit('https://img.pr0.app/2026/12/06/example.jpg');
   assert.match(image.url, /\/search-worker\.mjs$/);
   assert.deepEqual(image.data.packs, images);
+  assert.match(nodes.get('index-note').textContent, /Historischer Index im Aufbau.*SFW-Archiv im Aufbau \(Alt nach neu bis #23 geprüft/);
+  assert.doesNotMatch(nodes.get('index-note').textContent, /Uploads/);
   assert.equal(nodes.get('progress').max, flags.length);
   image.events.emit('message', { data: { type: 'done', scanned: flags.length, results: [{ id: 33, distance: 0 }] } });
   const [imageLink, imageCopy] = nodes.get('result-items').children[0].children[0].children;
@@ -112,6 +118,7 @@ test('the only search form sends every published pack of the detected media type
   assert.deepEqual(video.data.packs, videos);
   assert.equal(video.data.excluded, 104);
   assert.deepEqual(video.data.query.hashes, hashes);
+  assert.match(nodes.get('index-note').textContent, /Historischer Index im Aufbau.*Historisches SFW-Archiv geprüft/);
   assert.equal(nodes.get('progress').max, flags.length);
   video.events.emit('message', { data: {
     type: 'done',

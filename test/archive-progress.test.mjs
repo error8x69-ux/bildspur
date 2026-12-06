@@ -66,3 +66,49 @@ test('refitted ranges and an additive schema migration do not look like new arch
     assert.equal(compare(), true);
   } finally { db.close(); }
 }));
+
+test('public archival handoff follows the SFW frontier and video queue with the same global pauses', () => withCatalogPath(file => {
+  const options = { sfw: true };
+  const fresh = archiveProgressSnapshot(file, now, undefined, options);
+  const db = openCatalog(file, { shared: true });
+  try {
+    save(db, 'scan', { newest: 1000, oldest: 300 });
+    save(db, 'sfw_scan', { newest: 950, oldest: 800, skippedVideos: 2 });
+    save(db, 'sfw_scan_from_oldest', { newest: 300 });
+    save(db, 'sfw_archive_sections', { oldestThrough: 300, sections: [{ name: 'scan_section_a', after: 300, through: 799 }] });
+    save(db, 'sfw_scan_section_a', { newest: 600 });
+    save(db, 'sfw_video_feed', { newest: 940, oldest: 850 });
+    const snapshot = through => archiveProgressSnapshot(file, now, through, options);
+    const before = snapshot();
+    assert.equal(before.sfw, true);
+    assert.deepEqual(before.images, [[1, 600], [800, 950]]);
+    assert.deepEqual(before.legacyVideos, [[1, 600], [850, 940]]);
+    assert.equal(shouldContinueArchive(fresh, before, now), true);
+    assert.throws(() => shouldContinueArchive(before, archiveProgressSnapshot(file, now), now), /Importbereichen/);
+
+    const compare = () => shouldContinueArchive(before, snapshot(before.countedThrough), now);
+    save(db, 'scan', { newest: 1000, oldest: 200 });
+    const enqueue = db.prepare('INSERT INTO video_jobs(id,flags) VALUES (?,?)');
+    enqueue.run(400, 2);
+    enqueue.run(410, 3);
+    assert.equal(snapshot().dueVideos, false);
+    assert.equal(compare(), false);
+
+    save(db, 'sfw_scan_section_a', { newest: 650 });
+    enqueue.run(420, 1);
+    assert.equal(snapshot().discoveredVideos, 1);
+    assert.equal(snapshot().dueVideos, true);
+    assert.equal(compare(), true);
+    save(db, 'image_worker', { resumeAt: now + 60_000 });
+    assert.equal(compare(), false);
+    save(db, 'image_worker', { resumeAt: 0 });
+
+    save(db, 'sfw_scan', { newest: 950, oldest: 1, historyDone: true, skippedVideos: 2 });
+    save(db, 'sfw_video_feed', { newest: 940, oldest: 1, historyDone: true });
+    db.prepare('DELETE FROM video_jobs WHERE flags = 1').run();
+    assert.equal(snapshot().historyOpen, false);
+    assert.equal(snapshot().dueVideos, false);
+    assert.equal(compare(), false);
+    assert.equal(archiveProgressSnapshot(file, now).dueVideos, true);
+  } finally { db.close(); }
+}));

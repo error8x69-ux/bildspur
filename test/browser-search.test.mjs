@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { availableCategories, loadManifest, loadPack, packByteLength, packsForPost, pr0PostId, selectPacks } from '../site/catalog.mjs';
+import { availableCategories, loadManifest, loadPack, packByteLength, packsForPost, pr0PostId, selectPacks, validateImageCatalog } from '../site/catalog.mjs';
 import { archiveCoverageStatus } from '../site/coverage.mjs';
 import { cropRowBytes, encodeRows, fingerprint, format, rankRows, rowBytes } from '../site/fingerprint.mjs';
 import { sampleMs, validateVideoCatalog, videoFormat } from '../site/video-format.mjs';
@@ -93,6 +93,20 @@ test('both manifests accept an optional committed oldest-first frontier, includi
   for (const oldestFirstThroughId of invalid) {
     await assert.rejects(loadManifest(), /unbekanntes Format/);
     assert.throws(() => validateVideoCatalog({ ...video, coverage: { ...legacy, oldestFirstThroughId } }), /ungültiges Format/);
+  }
+});
+
+test('SFW progress remains separate from all-category coverage in both manifests', () => {
+  const coverage = { historyComplete: false, oldestId: 90 };
+  const sfwCoverage = { historyComplete: true, oldestFirstThroughId: 90, oldestId: 91 };
+  const image = { format, audience: 'shared', packs: [], count: 0 };
+  const video = { format: videoFormat, sampleMs, audience: 'shared', packs: [], count: 0 };
+  for (const [validate, base] of [[validateImageCatalog, image], [validateVideoCatalog, video]]) {
+    const manifest = validate({ ...base, coverage, sfwCoverage });
+    assert.deepEqual(manifest.coverage, coverage);
+    assert.deepEqual(manifest.sfwCoverage, sfwCoverage);
+    assert.equal(validate(base).sfwCoverage, undefined);
+    assert.throws(() => validate({ ...base, sfwCoverage: { ...sfwCoverage, oldestFirstThroughId: -1 } }), /Format/);
   }
 });
 

@@ -110,14 +110,17 @@ export function openCatalog(file, { personal = false, shared = false } = {}) {
   return db;
 }
 
-function checkpoint(db, name) {
-  const row = db.prepare('SELECT value FROM state WHERE name = ?').get(name);
+function checkpoint(db, name, scope = '') {
+  const row = db.prepare('SELECT value FROM state WHERE name = ?').get(scope + name);
   return row ? JSON.parse(row.value) : {};
 }
 
-function saveCheckpoint(db, name, state) {
-  db.prepare('INSERT OR REPLACE INTO state(name,value) VALUES (?,?)').run(name, JSON.stringify(state));
+function saveCheckpoint(db, name, state, scope = '') {
+  db.prepare('INSERT OR REPLACE INTO state(name,value) VALUES (?,?)').run(scope + name, JSON.stringify(state));
 }
+
+const sfwScope = 'sfw_';
+const archiveScope = access => access?.publicOnly ? sfwScope : '';
 
 const isId = id => Number.isInteger(id) && id > 0 && id <= 0xffffffff;
 
@@ -261,6 +264,31 @@ export function createPersonalAccess(input, request = fetch) {
         await tokenRefresh;
       }
       return getAuthorizedMedia(url, request, deadline, accept, `av=${token}`);
+    },
+  };
+}
+
+export function createPublicAccess(request = fetch) {
+  return {
+    publicOnly: true,
+    async verify() {},
+    async feed(url, deadline) {
+      const flags = url.searchParams.getAll('flags');
+      if (url.origin !== apiOrigin || url.pathname !== '/api/items/get' || url.username || url.password || url.hash ||
+          flags.length !== 1 || flags[0] !== String(publicFlags)) {
+        throw new Error('Der öffentliche Import erwartet eine SFW-Abfrage an pr0gramm.');
+      }
+      return get(url, request, deadline, 'application/json', { redirect: 'error' });
+    },
+    async image(url, flags, deadline, accept = 'image/*') {
+      const path = url.pathname.slice(1);
+      const allowed = accept === 'video/*' ? videoPath.test(path) &&
+        (videoOrigins.includes(url.origin) || url.origin === videoRedirectOrigin) :
+        accept === 'image/*' && imagePath.test(path) && url.origin === mediaOrigin;
+      if (flags !== publicFlags || !allowed || url.username || url.password || url.search || url.hash) {
+        throw new Error('Der öffentliche Import erwartet eine pr0gramm-Medienquelle der Kategorie SFW.');
+      }
+      return getAuthorizedMedia(url, request, deadline, accept);
     },
   };
 }
@@ -454,15 +482,16 @@ function imageMode(db, access) {
   const schema = db.prepare('PRAGMA user_version').get().user_version;
   const shared = schema === sharedSchema;
   const categorized = schema === personalSchema || shared;
-  if (categorized !== Boolean(access)) throw new Error('Der Import passt nicht zum gewählten Index und zur pr0gramm-Sitzung.');
-  return { shared, categorized };
+  const scope = archiveScope(access);
+  if (categorized !== Boolean(access) || (scope && !shared)) throw new Error('Der Import passt nicht zum gewählten Index und zur pr0gramm-Sitzung.');
+  return { shared, categorized, scope };
 }
 
 async function readImageFeed(db, { request, deadline, categorized, access, now }, parameter, cursor) {
   checkImagePause(db, now());
   deadline?.throwIfAborted();
   const url = new URL(source);
-  url.searchParams.set('flags', categorized ? allFlags : publicFlags);
+  url.searchParams.set('flags', categorized && !access.publicOnly ? allFlags : publicFlags);
   if (parameter) url.searchParams.set(parameter, cursor);
   const response = categorized ? await access.feed(url, deadline) : await get(url, request, deadline, 'application/json');
   if (!response.ok) {
@@ -527,12 +556,12 @@ function queueArchivePageVideos(db, videos, { access, now }) {
   return queued;
 }
 
-async function prepareImagePage(db, items, { shared, categorized, floor = 0, onQueuedVideos, ...options }) {
+async function prepareImagePage(db, items, { shared, categorized, scope, floor = 0, onQueuedVideos, ...options }) {
   const hasRow = db.prepare('SELECT 1 FROM features WHERE id = ?');
   const images = [];
   const videos = [];
   for (const item of items) {
-    const flagsAllowed = categorized ? isPr0Flags(item.flags) : item.flags === publicFlags;
+    const flagsAllowed = categorized && !scope ? isPr0Flags(item.flags) : item.flags === publicFlags;
     if (!flagsAllowed || item.id <= floor) continue;
     if (shared && isVideo(item)) {
       videos.push(item);
@@ -567,11 +596,12 @@ function writeImageRows(db, { rows, videos }, { shared, categorized }) {
   return { added, queuedVideos };
 }
 
-function clearStagedImages(db, lower, upper) {
-  db.prepare('DELETE FROM image_staging WHERE id BETWEEN ? AND ?').run(lower, upper);
+function clearStagedImages(db, lower, upper, scope) {
+  if (scope === sfwScope) db.prepare('DELETE FROM image_staging WHERE id BETWEEN ? AND ? AND flags = ?').run(lower, upper, publicFlags);
+  else db.prepare('DELETE FROM image_staging WHERE id BETWEEN ? AND ?').run(lower, upper);
 }
 
-function commitImagePage(db, state, { oldest, top, atEnd }, prepared, { refresh, pending, shared, categorized, floor = 0 }) {
+function commitImagePage(db, state, { oldest, top, atEnd }, prepared, { refresh, pending, shared, categorized, scope, floor = 0 }) {
   const { skipped } = prepared;
   const done = Boolean(atEnd || (refresh && oldest && oldest <= pending.floor) || (floor && oldest <= floor + 1));
   const boundary = floor && done ? floor + 1 : oldest;
@@ -592,10 +622,10 @@ function commitImagePage(db, state, { oldest, top, atEnd }, prepared, { refresh,
 
   db.exec('BEGIN IMMEDIATE');
   try {
-    if (JSON.stringify(checkpoint(db, 'scan')) !== JSON.stringify(state)) throw new Error('Ein anderer Import hat den Stand geändert. Starte den Import erneut.');
+    if (JSON.stringify(checkpoint(db, 'scan', scope)) !== JSON.stringify(state)) throw new Error('Ein anderer Import hat den Stand geändert. Starte den Import erneut.');
     const { added, queuedVideos } = writeImageRows(db, prepared, { shared, categorized });
-    if (shared && !refresh && isId(boundary)) clearStagedImages(db, boundary, state.oldest ? state.oldest - 1 : top);
-    saveCheckpoint(db, 'scan', updated);
+    if (shared && !refresh && isId(boundary)) clearStagedImages(db, boundary, state.oldest ? state.oldest - 1 : top, scope);
+    saveCheckpoint(db, 'scan', updated, scope);
     db.exec('COMMIT');
     const result = shared ? { done, added, skipped, oldest: boundary, queuedVideos } : { done, added, skipped, oldest: boundary };
     return { updated, result };
@@ -624,10 +654,10 @@ function commitAscendingImagePage(db, state, { oldest, top, atStart }, prepared,
   const key = section?.name ?? 'scan_from_oldest';
   db.exec('BEGIN IMMEDIATE');
   try {
-    if (JSON.stringify(checkpoint(db, key)) !== JSON.stringify(state)) {
+    if (JSON.stringify(checkpoint(db, key, mode.scope)) !== JSON.stringify(state)) {
       throw new Error('Ein anderer Archivcrawler hat den aufsteigenden Stand geändert.');
     }
-    const descending = section ? {} : checkpoint(db, 'scan');
+    const descending = section ? {} : checkpoint(db, 'scan', mode.scope);
     if (!section && (descending.historyDone || imageFrontsMeet(descending, state))) {
       db.exec('COMMIT');
       return { updated: state, result: { oldest: state.oldest, newest: state.newest, done: true, added: 0, skipped: 0, queuedVideos: 0 } };
@@ -639,7 +669,7 @@ function commitAscendingImagePage(db, state, { oldest, top, atStart }, prepared,
     const filtered = restrictImageRows(prepared, id => id < cutoff);
     const { added, queuedVideos } = writeImageRows(db, filtered, mode);
     const newest = section && done ? section.through : Math.max(state.newest ?? 0, Math.min(top, cutoff));
-    if (mode.shared) clearStagedImages(db, (state.newest ?? section?.after ?? 0) + 1, newest);
+    if (mode.shared) clearStagedImages(db, (state.newest ?? section?.after ?? 0) + 1, newest, mode.scope);
     const updated = {
       ...state, oldest: state.oldest ?? (section && oldest > newest ? undefined : Math.min(oldest, newest)),
       newest, checkedAt: new Date().toISOString(),
@@ -647,7 +677,7 @@ function commitAscendingImagePage(db, state, { oldest, top, atStart }, prepared,
     };
     if (section) Object.assign(updated, { after: section.after, through: section.through, sectionDone: done });
     else if (atStart && cutoff === Infinity) updated.historyDone = true;
-    saveCheckpoint(db, key, updated);
+    saveCheckpoint(db, key, updated, mode.scope);
     db.exec('COMMIT');
     return { updated, result: { oldest: updated.oldest, newest, done, added, skipped: filtered.skipped, queuedVideos } };
   } catch (error) {
@@ -658,7 +688,7 @@ function commitAscendingImagePage(db, state, { oldest, top, atStart }, prepared,
 
 export async function scanPage(db, { refresh = false, request = fetch, decode, delay = 250, deadline, access, now = Date.now, onQueuedVideos } = {}) {
   const mode = imageMode(db, access);
-  const state = checkpoint(db, 'scan');
+  const state = checkpoint(db, 'scan', mode.scope);
   if (refresh && !state.newest) throw new Error('Führe zuerst einen normalen scan aus.');
   if (!refresh && state.historyDone) return { done: true, added: 0, skipped: 0 };
   const pending = refresh ? state.refresh ?? { floor: state.newest } : {};
@@ -693,8 +723,8 @@ async function crawlImageArchive(db, { pages, request = fetch, decode, delay = 0
   const signal = deadline ? AbortSignal.any([deadline, controller.signal]) : controller.signal;
   const options = { ...mode, request, decode, deadline: signal, access, now, startImage: imageRequestSlots(db, delay, now), lanes: 2, stageImages: mode.shared };
   const prefetch = section && section.name !== 'scan_from_oldest' ? 1 : 4;
-  const readOpposite = section ? () => ({}) : () => checkpoint(db, ascending ? 'scan' : 'scan_from_oldest');
-  let state = checkpoint(db, ascending ? section?.name ?? 'scan_from_oldest' : 'scan');
+  const readOpposite = section ? () => ({}) : () => checkpoint(db, ascending ? 'scan' : 'scan_from_oldest', mode.scope);
+  let state = checkpoint(db, ascending ? section?.name ?? 'scan_from_oldest' : 'scan', mode.scope);
   const adoptingOldest = section?.name === 'scan_from_oldest' && section.after === 0 && state.through === undefined &&
     isId(state.newest) && state.newest < section.through;
   if (section && !adoptingOldest && Object.keys(state).length && (state.after !== section.after || state.through !== section.through)) {
@@ -823,7 +853,7 @@ function rememberVideoPosts(db, access, items, now) {
   const session = access[videoMetadataSession] ?? access;
   const pending = db.prepare('SELECT 1 FROM video_jobs WHERE id = ? AND unavailable = 0');
   for (const item of items) {
-    if (!isId(item.id) || !isPr0Flags(item.flags) || !pending.get(item.id)) continue;
+    if (!isId(item.id) || !isPr0Flags(item.flags) || (access.publicOnly && item.flags !== publicFlags) || !pending.get(item.id)) continue;
     const paths = mediaPaths(item);
     if (!paths.length || paths.length > 16 || paths.some(path => path.length > 256)) continue;
     // Delivery paths belong only to the current process and authenticated session.
@@ -840,9 +870,10 @@ function takeVideoMetadata(activity, access, id, now) {
   if (metadata.expiresAt > now) return metadata;
 }
 
-function findCachedVideoJob(db, { ids, metadata }, access, now) {
+function findCachedVideoJob(db, { ids, metadata }, access, now, scope) {
   const session = access[videoMetadataSession] ?? access;
-  const eligible = db.prepare('SELECT id, attempts, failure FROM video_jobs WHERE id = ? AND unavailable = 0 AND next_attempt_ms <= ?');
+  const eligible = db.prepare(`SELECT id, attempts, failure FROM video_jobs
+    WHERE id = ? AND unavailable = 0 AND next_attempt_ms <= ? ${scope}`);
   for (const [id, entry] of metadata) {
     if (entry.expiresAt <= now) metadata.delete(id);
     else if (entry.session === session && !ids.has(id)) {
@@ -855,10 +886,11 @@ function findCachedVideoJob(db, { ids, metadata }, access, now) {
 function chooseVideoJob(db, activity, access, now, preferMetadata) {
   const { ids, metadata } = activity;
   const session = access[videoMetadataSession] ?? access;
+  const scope = access.publicOnly ? `AND flags = ${publicFlags}` : '';
   function dueJob(retryOnly, oldestFirst, uncachedOnly = false) {
     const limit = ids.size + (uncachedOnly ? metadata.size : 0) + 1;
     const candidates = db.prepare(`SELECT id, attempts, failure FROM video_jobs
-      WHERE unavailable = 0 AND next_attempt_ms <= ? ${retryOnly ? 'AND next_attempt_ms > 0' : ''}
+      WHERE unavailable = 0 AND next_attempt_ms <= ? ${scope} ${retryOnly ? 'AND next_attempt_ms > 0' : ''}
       ORDER BY next_attempt_ms ${oldestFirst ? 'ASC' : 'DESC'}, id ${oldestFirst ? 'ASC' : 'DESC'} LIMIT ?`).iterate(now, limit);
     for (const candidate of candidates) {
       if (ids.has(candidate.id)) continue;
@@ -869,7 +901,7 @@ function chooseVideoJob(db, activity, access, now, preferMetadata) {
   }
   if (!preferMetadata) return dueJob(false, false);
 
-  const cached = activity.cachedStreak < cachedVideoBurst && findCachedVideoJob(db, activity, access, now);
+  const cached = activity.cachedStreak < cachedVideoBurst && findCachedVideoJob(db, activity, access, now, scope);
   if (cached) {
     activity.cachedStreak++;
     return cached;
@@ -907,6 +939,7 @@ function pacedVideoAccess(db, activity, access, delay, now) {
   }
   return {
     [videoMetadataSession]: access[videoMetadataSession] ?? access,
+    publicOnly: access.publicOnly === true,
     feed(url, deadline) {
       return send(() => access.feed(url, deadline), deadline);
     },
@@ -926,6 +959,7 @@ function pauseVideoWorker(db, failure, now) {
 
 export async function discoverVideoPage(db, { access, refresh = false, deadline, delay = 250, now = Date.now } = {}) {
   videoSession(db, access);
+  if (access.publicOnly) throw new Error('Der vollständige Videoarchivstand benötigt eine pr0gramm-Sitzung.');
   const state = checkpoint(db, 'video_feed');
   if ((!refresh && state.newest && archiveCoverage(db, state).historyComplete) || (refresh && !state.newest)) {
     return { done: true, queued: 0 };
@@ -1000,15 +1034,19 @@ export async function discoverVideoPage(db, { access, refresh = false, deadline,
 async function readVideoPost(id, access, deadline, delay) {
   await wait(delay, undefined, { signal: deadline });
   const url = new URL(source);
-  url.searchParams.set('flags', allFlags);
+  url.searchParams.set('flags', access.publicOnly ? publicFlags : allFlags);
   url.searchParams.set('id', id);
   const response = await access.feed(url, deadline);
-  if (!response.ok) throw await responseFailure(response);
+  if (!response.ok) {
+    const failure = await responseFailure(response);
+    if (access.publicOnly && failure.reason === 'missing') throw new SourceFailure('http');
+    throw failure;
+  }
   const feed = await response.json();
   if (!Array.isArray(feed.items) || feed.error || feed.limitedSearch) throw new SourceFailure('http');
   const item = feed.items.find(item => item?.id === id);
-  if (!item) throw new SourceFailure('missing');
-  if (!isPr0Flags(item.flags)) throw new SourceFailure('http');
+  if (!item) throw new SourceFailure(access.publicOnly ? 'http' : 'missing');
+  if (!isPr0Flags(item.flags) || (access.publicOnly && item.flags !== publicFlags)) throw new SourceFailure('http');
   return { flags: item.flags, paths: mediaPaths(item) };
 }
 
@@ -1089,8 +1127,8 @@ async function finishVideoJob(db, job, options, now) {
   const finishedAt = now();
   db.exec('BEGIN IMMEDIATE');
   try {
-    const current = db.prepare('SELECT attempts FROM video_jobs WHERE id = ?').get(job.id);
-    if (current?.attempts !== job.attempts) {
+    const current = db.prepare('SELECT attempts, flags FROM video_jobs WHERE id = ?').get(job.id);
+    if (current?.attempts !== job.attempts || (options.access.publicOnly && current.flags !== publicFlags)) {
       db.exec('ROLLBACK');
       return { id: job.id };
     }
@@ -1104,7 +1142,7 @@ async function finishVideoJob(db, job, options, now) {
     } else {
       const attempts = job.attempts + 1;
       const unavailable = failure.reason === 'decode' || failure.reason === 'capacity' || failure.reason === 'media-path' ||
-        (failure.reason === 'missing' && job.failure === 'missing' && attempts >= 3);
+        (!options.access.publicOnly && failure.reason === 'missing' && job.failure === 'missing' && attempts >= 3);
       const backoff = failure.reason === 'missing' ? 6 * 60 * minute : Math.min(2 ** Math.min(attempts, 12) * minute, day);
       const paused = pauseVideoWorker(db, failure, finishedAt);
       db.prepare('UPDATE video_jobs SET attempts = ?, next_attempt_ms = ?, failure = ?, unavailable = ? WHERE id = ?')
@@ -1144,16 +1182,16 @@ export async function drainVideoQueue(db, { onResult = () => {}, waitForWork, sh
   if (failed) throw failed.reason;
 }
 
-function planArchiveSections(db, target) {
-  const saved = checkpoint(db, 'archive_sections');
-  const sectionStates = Object.fromEntries((saved.sections ?? []).map(section => [section.name, checkpoint(db, section.name)]));
+function planArchiveSections(db, target, scope) {
+  const saved = checkpoint(db, 'archive_sections', scope);
+  const sectionStates = Object.fromEntries((saved.sections ?? []).map(section => [section.name, checkpoint(db, section.name, scope)]));
   const update = expandArchiveSectionPlan({ plan: saved, sectionStates, target,
-    descending: checkpoint(db, 'scan'), ascending: checkpoint(db, 'scan_from_oldest') });
+    descending: checkpoint(db, 'scan', scope), ascending: checkpoint(db, 'scan_from_oldest', scope) });
   if (!update) return saved.sections ? saved : { sections: [] };
   db.exec('BEGIN IMMEDIATE');
   try {
-    for (const [name, state] of Object.entries(update.checkpoints)) saveCheckpoint(db, name, state);
-    saveCheckpoint(db, 'archive_sections', update.plan);
+    for (const [name, state] of Object.entries(update.checkpoints)) saveCheckpoint(db, name, state, scope);
+    saveCheckpoint(db, 'archive_sections', update.plan, scope);
     db.exec('COMMIT');
     return update.plan;
   } catch (error) {
@@ -1162,13 +1200,13 @@ function planArchiveSections(db, target) {
   }
 }
 
-function archiveCoverage(db, descending, certifiedPrefix = 0) {
-  const ascending = checkpoint(db, 'scan_from_oldest');
-  const { sections = [] } = checkpoint(db, 'archive_sections');
+function archiveCoverage(db, descending, certifiedPrefix = 0, scope = '') {
+  const ascending = checkpoint(db, 'scan_from_oldest', scope);
+  const { sections = [] } = checkpoint(db, 'archive_sections', scope);
   let oldestFirstThroughId = Math.max(ascending.newest ?? 0, certifiedPrefix);
   let activeArchiveSections = 0;
   for (const section of sections) {
-    const state = checkpoint(db, section.name);
+    const state = checkpoint(db, section.name, scope);
     if (!state.sectionDone) activeArchiveSections++;
     if (section.after <= oldestFirstThroughId && state.newest > oldestFirstThroughId) {
       oldestFirstThroughId = state.newest;
@@ -1185,16 +1223,23 @@ function archiveCoverage(db, descending, certifiedPrefix = 0) {
   };
 }
 
-function manifestFor(db, packs) {
+function imageArchiveInfo(db, scope = '') {
+  const state = checkpoint(db, 'scan', scope);
+  const { sections = [], priorSections = [] } = checkpoint(db, 'archive_sections', scope);
+  const cursors = [state, ...['scan_from_oldest', ...priorSections, ...sections.map(section => section.name)].map(name => checkpoint(db, name, scope))];
+  return { checkedAt: cursors.map(section => section.checkedAt).filter(Boolean).sort().at(-1) ?? null,
+    coverage: { ...archiveCoverage(db, state, 0, scope), skippedImages: cursors.reduce((sum, section) => sum + (section.skippedImages ?? 0), 0) } };
+}
+
+function manifestFor(db, packs, shared = false) {
   const count = packs.reduce((total, pack) => total + pack.count, 0);
-  const state = checkpoint(db, 'scan');
-  const { sections = [], priorSections = [] } = checkpoint(db, 'archive_sections');
-  const otherSections = ['scan_from_oldest', ...priorSections, ...sections.map(section => section.name)].map(name => checkpoint(db, name));
+  const { checkedAt, coverage } = imageArchiveInfo(db);
+  const sfw = shared ? imageArchiveInfo(db, sfwScope) : undefined;
   const dates = db.prepare('SELECT MIN(NULLIF(created,0)) AS oldest, MAX(NULLIF(created,0)) AS newest FROM features').get();
   const isoDate = value => value ? new Date(value * 1000).toISOString() : null;
-  return { format, count, packs, checkedAt: [state, ...otherSections].map(section => section.checkedAt).filter(Boolean).sort().at(-1) ?? null,
+  return { format, count, packs, checkedAt: [checkedAt, sfw?.checkedAt].filter(Boolean).sort().at(-1) ?? null,
     indexedOldestAt: isoDate(dates.oldest), indexedNewestAt: isoDate(dates.newest),
-    coverage: { ...archiveCoverage(db, state), skippedImages: [state, ...otherSections].reduce((sum, section) => sum + (section.skippedImages ?? 0), 0) } };
+    coverage, ...(sfw && (sfw.coverage.newestId || sfw.coverage.oldestFirstThroughId) ? { sfwCoverage: sfw.coverage } : {}) };
 }
 
 const packName = (bytes, prefix = 'p') => `${prefix}-${createHash('sha256').update(bytes).digest('hex').slice(0, 20)}.bin`;
@@ -1269,7 +1314,7 @@ function exportCategorizedPacks(db, writePack, shared = false) {
       writePack(file, bytes);
       packs.push(stride === rowBytes ? { file, count, flags, minId, maxId } : { file, count, flags, minId, maxId, rowBytes: stride });
     }
-    const manifest = manifestFor(db, packs);
+    const manifest = manifestFor(db, packs, shared);
     db.exec('COMMIT');
     return manifest;
   } catch (error) {
@@ -1293,7 +1338,7 @@ function descendingVideoRange(state) {
   return { newest: state.newest, oldest, lower: state.historyDone ? 1 : oldest ?? state.newest };
 }
 
-function videoArchiveCoverage(db, scan, discovery) {
+function videoArchiveCoverage(db, scan, discovery, scope = '') {
   // A pre-queue checkpoint with skipped videos did not certify its full ID range for video.
   const common = scan.skippedVideos > 0 ? null : descendingVideoRange(scan);
   const legacy = descendingVideoRange(discovery);
@@ -1302,9 +1347,9 @@ function videoArchiveCoverage(db, scan, discovery) {
   const oldest = joined ? Math.min(head.oldest ?? head.newest, previous.oldest ?? previous.newest) : head?.oldest;
   const lower = joined ? Math.min(head.lower, previous.lower) : head?.lower;
   const descending = { newest: head?.newest, oldest };
-  let coverage = archiveCoverage(db, descending);
+  let coverage = archiveCoverage(db, descending, 0, scope);
   if (previous && !joined && previous.lower <= (coverage.oldestFirstThroughId ?? 0) + 1) {
-    coverage = archiveCoverage(db, descending, previous.newest);
+    coverage = archiveCoverage(db, descending, previous.newest, scope);
   }
   const frontier = coverage.oldestFirstThroughId ?? 0;
 
@@ -1362,17 +1407,29 @@ export function exportSharedVideoCatalog(db, out) {
     const ascending = checkpoint(db, 'scan_from_oldest');
     const discovery = checkpoint(db, 'video_feed');
     const coverage = videoArchiveCoverage(db, state, discovery);
+    const sfwState = checkpoint(db, 'scan', sfwScope);
+    const sfwAscending = checkpoint(db, 'scan_from_oldest', sfwScope);
+    const sfwCoverage = videoArchiveCoverage(db, sfwState, {}, sfwScope);
     const worker = checkpoint(db, 'video_worker');
-    const { pending, retry, unavailable } = db.prepare(`SELECT COUNT(CASE WHEN unavailable = 0 THEN 1 END) AS pending,
+    const { pending, retry, unavailable, sfwPending, sfwRetry, sfwUnavailable } = db.prepare(`SELECT COUNT(CASE WHEN unavailable = 0 THEN 1 END) AS pending,
       COUNT(CASE WHEN unavailable = 0 AND attempts > 0 THEN 1 END) AS retry,
-      COUNT(CASE WHEN unavailable = 1 THEN 1 END) AS unavailable FROM video_jobs`).get();
+      COUNT(CASE WHEN unavailable = 1 THEN 1 END) AS unavailable,
+      COUNT(CASE WHEN flags = ? AND unavailable = 0 THEN 1 END) AS sfwPending,
+      COUNT(CASE WHEN flags = ? AND unavailable = 0 AND attempts > 0 THEN 1 END) AS sfwRetry,
+      COUNT(CASE WHEN flags = ? AND unavailable = 1 THEN 1 END) AS sfwUnavailable FROM video_jobs`).get(publicFlags, publicFlags, publicFlags);
     const count = packs.reduce((sum, pack) => sum + pack.count, 0);
+    const sfwCount = packs.reduce((sum, pack) => sum + (pack.flags === publicFlags ? pack.count : 0), 0);
     manifest = validateVideoCatalog({ format: videoFormat, sampleMs, audience: 'shared',
       count, packs: packs.sort((first, second) => second.maxId - first.maxId),
-      checkedAt: [state.checkedAt, ascending.checkedAt, discovery.checkedAt, worker.checkedAt].filter(Boolean).sort().at(-1) ?? null,
+      checkedAt: [state.checkedAt, ascending.checkedAt, discovery.checkedAt, worker.checkedAt, sfwState.checkedAt,
+        sfwAscending.checkedAt].filter(Boolean).sort().at(-1) ?? null,
       coverage: { ...coverage, backfillPending: !coverage.historyComplete,
         discoveredVideos: count + pending + unavailable, indexedVideos: count, pendingVideos: pending,
-        retryVideos: retry, unavailableVideos: unavailable } });
+        retryVideos: retry, unavailableVideos: unavailable },
+      ...(sfwCoverage.newestId || sfwCoverage.oldestFirstThroughId ? { sfwCoverage: {
+        ...sfwCoverage, backfillPending: !sfwCoverage.historyComplete, discoveredVideos: sfwCount + sfwPending + sfwUnavailable,
+        indexedVideos: sfwCount, pendingVideos: sfwPending, retryVideos: sfwRetry, unavailableVideos: sfwUnavailable,
+      } } : {}) });
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
@@ -1561,18 +1618,19 @@ export function verifyCatalog(file, { personal = false, shared = false } = {}) {
     const { count } = db.prepare('SELECT COUNT(*) AS count FROM features').get();
     const descending = checkpoint(db, 'scan');
     const ascending = checkpoint(db, 'scan_from_oldest');
-    const usableImages = Boolean(count && (descending.newest || isId(ascending.newest)));
+    const publicCursor = shared && (isId(checkpoint(db, 'scan', sfwScope).newest) || isId(checkpoint(db, 'scan_from_oldest', sfwScope).newest));
+    const usableImages = Boolean(count && (descending.newest || isId(ascending.newest) || publicCursor));
     const videoTable = shared && db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'videos'").get();
     const videoCount = videoTable ? db.prepare('SELECT COUNT(*) AS count FROM videos').get().count : 0;
-    const usableVideos = videoCount && (isId(descending.newest) || isId(checkpoint(db, 'video_feed').newest) || isId(ascending.newest));
+    const usableVideos = videoCount && (isId(descending.newest) || isId(checkpoint(db, 'video_feed').newest) || isId(ascending.newest) || publicCursor);
     if (!usableImages && !usableVideos) throw new Error('Der Index enthält keine Posts.');
     return { imageCount: count, videoCount };
   } finally { db.close(); }
 }
 
-async function importArchiveImages(db, { access, decode, deadline, pages, report, onQueuedVideos, floor = 0, reservePage }) {
+async function importArchiveImages(db, { access, decode, deadline, pages, report, onQueuedVideos, floor = 0, reservePage, refreshHead = true }) {
   const options = { access, decode, deadline, delay: 0, onQueuedVideos };
-  if (checkpoint(db, 'scan').newest) {
+  if (refreshHead && checkpoint(db, 'scan', archiveScope(access)).newest) {
     const refreshDeadline = AbortSignal.any([deadline, AbortSignal.timeout(450000)]);
     try {
       for (let page = 0; page < 24; page++) {
@@ -1596,8 +1654,9 @@ async function importArchiveImages(db, { access, decode, deadline, pages, report
 
 export async function runArchiveImport(db, {
   session, decode, videoDecode, pages, seconds, videoPages, archiveWorkers = archiveSectionCount, request = fetch, report = console.log,
-  probeRate = false,
+  probeRate = false, publicOnly = false,
 }) {
+  if (publicOnly && (probeRate || session !== undefined)) throw new Error('Der SFW-Archivimport verwendet weder eine Sitzung noch den Importtempo-Test.');
   const probe = probeRate ? createArchiveRateProbe({ request, report }) : undefined;
   const probeStop = probe && new AbortController();
   const verificationDeadline = AbortSignal.timeout((probe ? 60 : seconds) * 1000);
@@ -1608,13 +1667,15 @@ export async function runArchiveImport(db, {
       logPause(getResumeAt());
       return;
     }
-    const access = createPersonalAccess(session, createArchiveFetch({
+    const paced = createArchiveFetch({
       request: probe?.request ?? request, intervalMs: probe?.intervalMs ?? archiveIntervalMs, getResumeAt,
       onRateLimit(header) {
         pauseImageWorker(db, header, Date.now());
         probeStop?.abort(new ArchivePausedError(getResumeAt()));
       },
-    }));
+    });
+    const access = publicOnly ? createPublicAccess(paced) : createPersonalAccess(session, paced);
+    imageMode(db, access);
     try { await access.verify(verificationDeadline); }
     catch (error) {
       if (getResumeAt() > Date.now()) { logPause(getResumeAt()); return; }
@@ -1636,21 +1697,32 @@ export async function runArchiveImport(db, {
 }
 
 async function runArchiveCrawlers(db, { access, decode, videoDecode, deadline, pages, seconds, videoPages, archiveWorkers, report }) {
-  const plan = pages ? planArchiveSections(db, archiveWorkers) : { sections: [] };
-  report(`${2 + plan.sections.length} Archivcrawler für ältere, mittlere und neuere Beiträge. ${archiveVideoWorkers} Videocrawler indexieren parallel.`);
-  const legacyVideoGap = (checkpoint(db, 'scan').skippedVideos ?? 0) > 0 && !archiveCoverage(db, checkpoint(db, 'video_feed')).historyComplete;
+  const scope = archiveScope(access);
   const videoJobs = new EventTarget();
   let queuedByArchive = 0;
   const onQueuedVideos = count => {
     queuedByArchive += count;
     videoJobs.dispatchEvent(new Event('queued'));
   };
+  let bootstrap;
+  if (scope && pages && !checkpoint(db, 'scan', scope).newest) {
+    try { bootstrap = await scanPage(db, { access, decode, deadline, delay: 0, onQueuedVideos }); }
+    catch (error) {
+      if (deadline.aborted || error instanceof ArchivePausedError || catalogImportResumeAt(db) > Date.now()) return;
+      throw error;
+    }
+    report(`SFW-Archivstart: ${bootstrap.added} Bilder, ${queuedByArchive} Videos vorgemerkt.`);
+  }
+  const plan = pages ? planArchiveSections(db, archiveWorkers, scope) : { sections: [] };
+  if (scope) report('Öffentlicher SFW-Archivimport ohne Sitzungscookie.');
+  report(`${2 + plan.sections.length} Archivcrawler für ältere, mittlere und neuere Beiträge. ${archiveVideoWorkers} Videocrawler indexieren parallel.`);
+  const legacyVideoGap = !scope && (checkpoint(db, 'scan').skippedVideos ?? 0) > 0 && !archiveCoverage(db, checkpoint(db, 'video_feed')).historyComplete;
   const options = { access, decode, deadline, pages, report, onQueuedVideos, reservePage: archivePageSlots(16) };
   const oldestSection = plan.oldestThrough ? { name: 'scan_from_oldest', after: 0, through: plan.oldestThrough } : undefined;
   const ascending = [{ label: 'Alt → neu', section: oldestSection }, ...plan.sections.map((section, index) => ({
     label: `Abschnitt ${index + 2} (#${section.after + 1}–#${section.through})`, section,
   }))];
-  const sweeps = [importArchiveImages(db, { ...options, floor: plan.newestFloor })];
+  const sweeps = [importArchiveImages(db, { ...options, floor: plan.newestFloor, refreshHead: !bootstrap })];
   if (pages) {
     for (const { label, section } of ascending) {
       sweeps.push(scanArchiveFromOldest(db, { ...options, section, onPage(result, page) {
@@ -1661,7 +1733,7 @@ async function runArchiveCrawlers(db, { access, decode, videoDecode, deadline, p
   }
   const crawlers = Promise.allSettled(sweeps);
   const videos = runVideoWorker(db, {
-    access, deadline, pages: videoPages ?? (legacyVideoGap ? 100 : 0), seconds, delay: 0,
+    access, deadline, pages: scope ? 0 : videoPages ?? (legacyVideoGap ? 100 : 0), seconds, delay: 0,
     verified: true, externalProducer: crawlers, videoJobs, videoDecode, workers: archiveVideoWorkers, preferMetadata: true,
   });
   const [crawlOutcomes, videoOutcomes] = await Promise.all([crawlers, Promise.allSettled([videos])]);
@@ -1686,10 +1758,12 @@ async function main() {
   let shared = false;
   let cookieStdin = false;
   let probeRate = false;
+  let publicOnly = false;
   let medium;
   for (let i = 0; i < args.length; i++) {
     if (action === 'scan' && args[i] === '--refresh') refresh = true;
     else if (archive && args[i] === '--probe-rate') probeRate = true;
+    else if (archive && args[i] === '--sfw') publicOnly = true;
     else if (imports && args[i] === '--pages') pages = Number(args[++i]);
     else if (imports && args[i] === '--seconds') seconds = Number(args[++i]);
     else if (args[i] === '--all-categories') personal = true;
@@ -1703,6 +1777,7 @@ async function main() {
   if (personal && shared) throw new Error('Wähle genau einen Index aus.');
   if ((action === 'videos' || archive) && !shared) throw new Error(`${action} setzt --shared voraus.`);
   if (medium === 'videos' && !shared) throw new Error('--medium videos setzt --shared voraus.');
+  if (publicOnly && (cookieStdin || probeRate)) throw new Error('--sfw kann weder mit --cookie-stdin noch mit --probe-rate verwendet werden.');
   if (cookieStdin && !personal && !shared) throw new Error('--cookie-stdin setzt --all-categories oder --shared voraus.');
   if (!Number.isInteger(pages) || pages < (archive ? 0 : 1) || pages > 100) {
     throw new Error(`--pages muss zwischen ${archive ? 0 : 1} und 100 liegen.`);
@@ -1749,7 +1824,7 @@ async function main() {
         return;
       }
     }
-    const session = personal || shared ? await readSession(cookieStdin) : undefined;
+    const session = (personal || shared) && !publicOnly ? await readSession(cookieStdin) : undefined;
     const access = !archive && session !== undefined ? createPersonalAccess(session) : undefined;
     const deadline = seconds ? AbortSignal.timeout(seconds * 1000) : undefined;
     if (action === 'videos') {
@@ -1760,7 +1835,7 @@ async function main() {
     const decode = bytes => sharp(bytes, { limitInputPixels: maxPixels }).autoOrient()
       .toColorspace('srgb').ensureAlpha().raw().toBuffer({ resolveWithObject: true });
     if (archive) {
-      await runArchiveImport(db, { session, decode, pages, seconds, probeRate });
+      await runArchiveImport(db, { session, decode, pages, seconds, probeRate, publicOnly });
       return;
     }
     try { await access?.verify(deadline); }

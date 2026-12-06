@@ -54,12 +54,18 @@ function describeIndex() {
   const media = video ? 'Videos' : isSharedCatalog(index) ? 'Bilder' : 'SFW-Bilder';
   indexStatusText.textContent = index.count ? `${amount.format(index.count)} ${media} im Index` : `${name} ist leer`;
   const { notes, showIndexedDates } = archiveCoverageStatus(index.coverage);
+  if (index.sfwCoverage) {
+    const [building, ...progress] = archiveCoverageStatus(index.sfwCoverage).notes;
+    if (building) notes.push(progress.length ? `SFW-Archiv im Aufbau (${progress.join(' · ')})` : 'SFW-Archiv im Aufbau');
+    else if (index.sfwCoverage.historyComplete === true) notes.push('Historisches SFW-Archiv geprüft');
+  }
   if (video) {
     const { pendingVideos, unavailableVideos } = index.coverage ?? {};
     if (pendingVideos > 0) notes.push(`${amount.format(pendingVideos)} ausstehend`);
     if (unavailableVideos > 0) notes.push(`${amount.format(unavailableVideos)} an der Quelle nicht abrufbar`);
   }
-  if (showIndexedDates && [index.indexedOldestAt, index.indexedNewestAt].every(value => value && Number.isFinite(Date.parse(value)))) {
+  const comparableDates = showIndexedDates && (!index.sfwCoverage || index.coverage?.historyComplete === true);
+  if (comparableDates && [index.indexedOldestAt, index.indexedNewestAt].every(value => value && Number.isFinite(Date.parse(value)))) {
     const oldest = calendar.format(new Date(index.indexedOldestAt));
     const newest = calendar.format(new Date(index.indexedNewestAt));
     notes.push(oldest === newest ? `Uploads vom ${oldest}` : `Uploads ${oldest} bis ${newest}`);

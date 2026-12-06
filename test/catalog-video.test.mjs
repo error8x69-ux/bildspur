@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { iterateVideoPack, sampleMs, videoFormat } from '../site/video-format.mjs';
 import { ArchivePausedError } from '../tools/archive-pacer.mjs';
-import { createPersonalAccess, discoverVideoPage, drainVideoJob, drainVideoQueue, exportSharedCatalog, exportSharedVideoCatalog, openCatalog, runVideoWorker, scanPage, verifyCatalog } from '../tools/catalog.mjs';
+import { createPersonalAccess, createPublicAccess, discoverVideoPage, drainVideoJob, drainVideoQueue, exportSharedCatalog, exportSharedVideoCatalog, openCatalog, runVideoWorker, scanPage, verifyCatalog } from '../tools/catalog.mjs';
 import { RetryableVideoError } from '../tools/video-import.mjs';
 
 const decodeImage = async () => ({ data: new Uint8Array(64), info: { width: 4, height: 4 } });
@@ -645,4 +645,59 @@ test('canonical video delivery follows only allowlisted redirects preserving the
   forbidden = true;
   await assert.rejects(access.image(url, file.flags, undefined, 'video/*'), /pr0gramm/);
   assert.deepEqual(called, ['vid.pr0.app', 'vid-hot.pr0.app', 'vid.pr0.app']);
+});
+
+test('public access requests only cookie-free SFW metadata and allowlisted media', async () => {
+  const called = [];
+  const access = createPublicAccess(async (url, options) => {
+    called.push(url.href);
+    assert.equal(new Headers(options.headers).has('cookie'), false);
+    assert.equal(options.redirect, 'error');
+    return new Response();
+  });
+  const image = new URL(post(180, 1, 'jpg').image, 'https://img.pr0.app');
+  const listing = 'https://pr0.app/api/items/get?flags=1';
+  await access.verify();
+  await access.feed(new URL(listing));
+  await access.image(image, 1);
+  await assert.rejects(access.feed(new URL(`${listing}&flags=31`)), /SFW/);
+  await assert.rejects(access.feed(new URL('https://pr0.app/api/user/avToken?flags=1')), /SFW/);
+  await assert.rejects(access.image(image, 3), /SFW/);
+  await assert.rejects(access.image(new URL(image.pathname, 'https://example.net'), 1), /SFW/);
+  assert.deepEqual(called, [listing, image.href]);
+});
+
+test('public video worker leaves restricted jobs and category changes available for a shared retry', async () => {
+  const db = openCatalog(':memory:', { shared: true });
+  const calls = [];
+  const access = createPublicAccess(async (url, options) => {
+    assert.equal(new Headers(options.headers).has('cookie'), false);
+    if (url.pathname === '/api/items/get') {
+      assert.equal(url.searchParams.get('flags'), '1');
+      const id = Number(url.searchParams.get('id'));
+      calls.push(id);
+      if (id === 238) return new Response(null, { status: 404 });
+      return Response.json({ items: [post(id, id === 239 ? 16 : 1, 'mp4')] });
+    }
+    calls.push(url.pathname);
+    return new Response(Uint8Array.of(1));
+  });
+  try {
+    db.exec(`INSERT INTO video_jobs(id, flags) VALUES (241, 3), (240, 1), (239, 1);
+      INSERT INTO video_jobs(id, flags, attempts, failure) VALUES (238, 1, 2, 'missing');`);
+    const options = { access, delay: 0, videoDecode: async () => sample };
+    await assert.rejects(discoverVideoPage(db, options), /pr0gramm-Sitzung/);
+    assert.deepEqual(await drainVideoJob(db, options), { id: 240, indexed: true });
+    assert.deepEqual(await drainVideoJob(db, options),
+      { id: 239, unavailable: false, retry: true, reason: 'http' });
+    assert.deepEqual(await drainVideoJob(db, { ...options, preferMetadata: true }),
+      { id: 238, unavailable: false, retry: true, reason: 'http' });
+    assert.deepEqual(await drainVideoJob(db, options), { idle: true });
+    assert.deepEqual(calls, [240, new URL(post(240, 1, 'mp4').image, 'https://vid-hot.pr0.app').pathname, 239, 238]);
+    assert.equal(db.prepare('SELECT flags FROM videos WHERE id = 240').get().flags, 1);
+    const jobs = db.prepare('SELECT id, attempts, unavailable FROM video_jobs ORDER BY id').all();
+    assert.deepEqual(jobs.map(({ id, attempts, unavailable }) => [id, attempts, unavailable]), [[238, 3, 0], [239, 1, 0], [241, 0, 0]]);
+  } finally {
+    db.close();
+  }
 });

@@ -60,7 +60,7 @@ export function selectPersonalPacks(manifest, selection) {
 
 export function validateImageCatalog(manifest, indexRoot = root) {
   const shared = isSharedCatalog(manifest);
-  if (manifest?.format !== format || !validArchiveFrontier(manifest.coverage) ||
+  if (manifest?.format !== format || !validArchiveFrontier(manifest.coverage) || !validArchiveFrontier(manifest.sfwCoverage) ||
       !Array.isArray(manifest.packs) || manifest.packs.length > (shared ? 4096 : 1200) ||
       !manifest.packs.every(pack => packName.test(pack?.file) &&
         (packStride(pack) === rowBytes || (shared && packStride(pack) === cropRowBytes)) &&

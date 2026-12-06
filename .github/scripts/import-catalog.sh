@@ -9,18 +9,18 @@ unset BILDSPUR_PR0_SESSION
 mode=${CATALOG_MODE:-sfw}
 event=${GITHUB_EVENT_NAME:-workflow_dispatch}
 rate_probe=${RATE_PROBE:-false}
-if [[ "$rate_probe" == true && ( "$event" != workflow_dispatch || "$mode" != shared || -z "$bildspur_session" ) ]]; then
+public_only=${PUBLIC_ONLY:-false}
+if [[ "$mode" == shared && -z "$bildspur_session" ]]; then public_only=true; fi
+if [[ "$public_only" == true && "$mode" != shared ]]; then
+  echo 'Der öffentliche Archivimport benötigt den gemeinsamen Index.' >&2
+  exit 1
+fi
+if [[ "$rate_probe" == true && ( "$event" != workflow_dispatch || "$mode" != shared || "$public_only" == true ) ]]; then
   echo 'Der Importtempo-Test benötigt einen manuellen Lauf mit eingerichteter gemeinsamer pr0gramm-Sitzung.' >&2
   exit 1
 fi
 db=data/bildspur.sqlite
-if [[ "$mode" == shared ]]; then
-  db=data/bildspur-shared.sqlite
-  if [[ -z "$bildspur_session" ]]; then
-    echo '::warning::Die Import-Sitzung fehlt. Bildspur verwendet den zuletzt gesicherten gemeinsamen Index.'
-    exit 0
-  fi
-fi
+if [[ "$mode" == shared ]]; then db=data/bildspur-shared.sqlite; fi
 
 pages=${HISTORY_PAGES:-}
 video_seconds=${VIDEO_SECONDS:-3600}
@@ -61,12 +61,14 @@ if [[ "$first" == paused ]]; then
     sleep "$wait_seconds"
   fi
 fi
-if [[ "$image_state" == initial && "$pages" == 0 ]]; then pages=24; fi
+if [[ "$pages" == 0 && ( "$public_only" == true && ! -f "$db" || "$public_only" != true && "$image_state" == initial ) ]]; then pages=24; fi
 
 catalog() {
   local action=$1
   shift
-  if [[ "$mode" == shared ]]; then
+  if [[ "$public_only" == true ]]; then
+    node tools/catalog.mjs "$action" --shared --sfw "$@"
+  elif [[ "$mode" == shared ]]; then
     printf '%s\n' "$bildspur_session" | node tools/catalog.mjs "$action" --shared --cookie-stdin "$@"
   else
     node tools/catalog.mjs "$action" "$@"
@@ -83,7 +85,8 @@ images() {
   fi
 }
 
-if [[ "$mode" == shared && "$event" != push ]]; then
+if [[ "$mode" == shared && ( "$event" != push || "$public_only" == true ) ]]; then
+  if [[ "$event" == push ]]; then video_seconds=$image_seconds; fi
   if [[ "$rate_probe" == true ]]; then
     catalog archive --pages "$pages" --probe-rate
   elif ! catalog archive --pages "$pages" --seconds "$video_seconds"; then

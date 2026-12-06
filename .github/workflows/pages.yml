@@ -4,7 +4,8 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: '7,22,37,52 * * * *'
+    - cron: '7,22,37 * * * *'
+    - cron: '52 * * * *'
   workflow_dispatch:
     inputs:
       history_pages:
@@ -21,6 +22,10 @@ on:
         default: false
       continue_archive:
         description: Archiv nach messbarem Fortschritt automatisch weiter importieren
+        type: boolean
+        default: true
+      public_only:
+        description: Nur öffentliche SFW-Bilder und -Videos ohne Konto abrufen
         type: boolean
         default: true
       publish_pages:
@@ -48,6 +53,7 @@ jobs:
       contents: write
     outputs:
       mode: ${{ steps.catalog.outputs.mode }}
+      public_only: ${{ steps.catalog.outputs.public_only }}
       ready: ${{ steps.verify.outputs.ready }}
       digest: ${{ steps.checkpoint.outputs.digest }}
       continue_archive: ${{ steps.progress.outputs.continue_archive }}
@@ -69,14 +75,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHARED_ENABLED: ${{ secrets.BILDSPUR_PR0_SESSION != '' && 'yes' || 'no' }}
+          PUBLIC_ONLY: ${{ (inputs.public_only && !inputs.probe_rate) || github.event.schedule == '7,22,37 * * * *' }}
         run: |
           set -euo pipefail
           bash .github/scripts/catalog-state.sh restore shared
-          if [[ "$SHARED_ENABLED" == yes || -f data/bildspur-shared.sqlite ]]; then
+          if [[ "$SHARED_ENABLED" == yes || "$PUBLIC_ONLY" == true || -f data/bildspur-shared.sqlite ]]; then
             echo 'mode=shared' >> "$GITHUB_OUTPUT"
+            if [[ "$PUBLIC_ONLY" == true || "$SHARED_ENABLED" == no ]]; then
+              echo 'public_only=true' >> "$GITHUB_OUTPUT"
+            else
+              echo 'public_only=false' >> "$GITHUB_OUTPUT"
+            fi
           else
             bash .github/scripts/catalog-state.sh restore sfw
             echo 'mode=sfw' >> "$GITHUB_OUTPUT"
+            echo 'public_only=false' >> "$GITHUB_OUTPUT"
           fi
       - name: FFmpeg für den Videoimport bereitstellen
         if: steps.catalog.outputs.mode == 'shared' && github.event_name != 'push'
@@ -91,14 +104,20 @@ jobs:
           (github.event_name == 'schedule' ||
           (github.event_name == 'workflow_dispatch' && inputs.continue_archive &&
           !inputs.probe_rate && inputs.history_pages > 0))
-        run: node tools/archive-progress.mjs snapshot data/bildspur-shared.sqlite > "$RUNNER_TEMP/archive-progress.json"
+        env:
+          PUBLIC_ONLY: ${{ steps.catalog.outputs.public_only }}
+        run: |
+          args=()
+          if [[ "$PUBLIC_ONLY" == true ]]; then args+=(--sfw); fi
+          node tools/archive-progress.mjs snapshot data/bildspur-shared.sqlite "${args[@]}" > "$RUNNER_TEMP/archive-progress.json"
       - name: pr0gramm-Bilder und -Videos indizieren
         env:
           HISTORY_PAGES: ${{ inputs.history_pages }}
           VIDEO_SECONDS: ${{ inputs.video_seconds }}
           RATE_PROBE: ${{ inputs.probe_rate }}
           CATALOG_MODE: ${{ steps.catalog.outputs.mode }}
-          BILDSPUR_PR0_SESSION: ${{ secrets.BILDSPUR_PR0_SESSION }}
+          PUBLIC_ONLY: ${{ steps.catalog.outputs.public_only }}
+          BILDSPUR_PR0_SESSION: ${{ steps.catalog.outputs.public_only != 'true' && secrets.BILDSPUR_PR0_SESSION || '' }}
         run: bash .github/scripts/import-catalog.sh
       - name: Importierten Index prüfen
         id: verify
@@ -239,4 +258,7 @@ jobs:
       - name: Import am gesicherten Stand fortsetzen
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main --field "tested_revision=$GITHUB_SHA"
+          PUBLIC_ONLY: ${{ needs.catalog.outputs.public_only }}
+        run: |
+          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            --field "tested_revision=$GITHUB_SHA" --field "public_only=$PUBLIC_ONLY"
