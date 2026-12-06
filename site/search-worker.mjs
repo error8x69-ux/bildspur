@@ -1,6 +1,7 @@
 import { compareMatches, encodeRows, fingerprint, queryHashesForRecord, rankRows } from './fingerprint.mjs';
 import { isPr0PostHost, loadPack, packStride, pr0PostId } from './catalog.mjs';
 import { scanIndexPacks } from './pack-search.mjs';
+import { packSearchLanes } from './parallel-search.mjs';
 import { fingerprintsForSearch } from './query-variants.mjs';
 
 const maxBytes = 16 * 1024 ** 2;
@@ -117,10 +118,14 @@ self.addEventListener('message', async ({ data: request }) => {
     }
     const queries = indexed ? indexed.queries : await fileHash(file, { broad });
     if (packs) {
+      const searchPack = async (pack, limit) => {
+        const view = pack.file === indexed?.file ? indexed.view : await loadPack(pack);
+        return rankRows(view, queries, [], { broad, excluded, flags: pack.flags, stride: packStride(pack), limit });
+      };
       const coverage = await scanIndexPacks(packs, {
         priorityFile: indexed?.file,
-        load: pack => pack.file === indexed?.file ? indexed.view : loadPack(pack),
-        rank: (view, pack, limit) => rankRows(view, queries, [], { broad, excluded, flags: pack.flags, stride: packStride(pack), limit }),
+        searchPack,
+        openLane: packSearchLanes(packs, { medium: 'image', queries, broad, excluded }, searchPack),
         compare: compareMatches,
         onProgress: update => {
           ({ scanned, skipped, results } = update);

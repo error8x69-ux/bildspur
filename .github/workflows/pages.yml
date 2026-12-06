@@ -27,6 +27,9 @@ on:
         description: Zusätzlich die Website auf GitHub Pages veröffentlichen
         type: boolean
         default: false
+      tested_revision:
+        description: Geprüfte Commit-ID eines vorherigen Archivlaufs
+        type: string
 
 permissions:
   contents: read
@@ -58,6 +61,9 @@ jobs:
           package-manager-cache: false
       - run: npm ci --no-audit --no-fund
       - run: npm test
+        if: >-
+          github.event_name != 'workflow_dispatch' || github.actor != 'github-actions[bot]' ||
+          inputs.tested_revision != github.sha
       - name: Index-Checkpoint wiederherstellen
         id: catalog
         env:
@@ -185,11 +191,18 @@ jobs:
           PUBLISH_PAGES: ${{ github.event_name == 'push' || inputs.publish_pages || false }}
           PAGES_URL: ${{ steps.pages.outputs.base_url }}
         run: |
+          revision=$(git rev-parse HEAD:site)
           if [[ "$PUBLISH_PAGES" != true ]]; then
-            status=$(curl --silent --show-error --max-time 10 --output /dev/null --write-out '%{http_code}' \
-              "${PAGES_URL%/}/published-index.mjs") || status=
-            if [[ "$status" != 404 ]]; then exit 0; fi
+            remote_revision="$RUNNER_TEMP/bildspur-site-revision.txt"
+            status=$(curl --silent --show-error --max-time 10 --output "$remote_revision" --write-out '%{http_code}' \
+              "${PAGES_URL%/}/site-revision.txt") || exit 0
+            case "$status" in
+              200) if [[ "$(<"$remote_revision")" == "$revision" ]]; then exit 0; fi ;;
+              404) ;;
+              *) exit 0 ;;
+            esac
           fi
+          printf '%s\n' "$revision" > dist/site-revision.txt
           echo 'publish_pages=yes' >> "$GITHUB_OUTPUT"
       - uses: actions/upload-pages-artifact@v4
         if: steps.site.outputs.publish_pages == 'yes'
@@ -226,4 +239,4 @@ jobs:
       - name: Import am gesicherten Stand fortsetzen
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main --field "tested_revision=$GITHUB_SHA"

@@ -3,8 +3,8 @@ import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { encodeVideoDelta } from '../site/video-delta.mjs';
-import { encodeVideoPack, sampleMs } from '../site/video-format.mjs';
-import { prepareVideoQuery, rankVideoContainment } from '../site/video-match.mjs';
+import { encodeVideoPack, sampleMs, validateVideoCatalog, videoFormat } from '../site/video-format.mjs';
+import { prepareVideoQuery, rankVideoContainment, selectVideoPacks } from '../site/video-match.mjs';
 
 function timeline(count, seed) {
   const hashes = new Uint32Array(count * 2);
@@ -53,6 +53,46 @@ test('recognizes a short two-second clip with enough distinctive frames', () => 
   const matching = video(71, embedded(query.hashes, 10, 28, 524));
   const result = rankVideoContainment(pack(matching), query, []);
   assert.deepEqual(result.map(hit => [hit.id, hit.startMs, hit.matchedFrames]), [[71, 5000, 4]]);
+});
+
+test('preserves ranking for an unaligned video pack', () => {
+  const query = video(0, timeline(12, 164));
+  const bytes = encodeVideoPack([video(72, timeline(2, 431)), video(73, embedded(query.hashes, 17, 48, 246))]);
+  const aligned = new DataView(bytes.buffer);
+  const buffer = new Uint8Array(bytes.length + 2);
+  buffer.set(bytes, 1);
+  const unaligned = new DataView(buffer.buffer, 1, bytes.length);
+  const expected = rankVideoContainment(aligned, query, []);
+  assert.deepEqual(expected.map(hit => hit.id), [73]);
+  assert.deepEqual(rankVideoContainment(unaligned, query, []), expected);
+});
+
+test('validates a corrupt video record before filtering it by duration or ID', () => {
+  const query = video(0, timeline(12, 164));
+  const view = pack(video(72, timeline(2, 431)));
+  view.setUint32(8, 3, true);
+  assert.throws(() => rankVideoContainment(view, query, [], { excluded: 72 }), /Video-Indexeintrag/);
+});
+
+test('only skips video packs whose maximum duration is below the matching boundary', () => {
+  const query = video(0, timeline(20, 84));
+  const tooShort = { count: 8, maxDurationMs: 7899 };
+  const boundary = { count: 2, maxDurationMs: 7900 };
+  const longer = { count: 3, maxDurationMs: 20_000 };
+  const legacy = { count: 1 };
+  assert.deepEqual(selectVideoPacks([tooShort, boundary, longer, legacy], query),
+    { packs: [boundary, longer, legacy], filtered: tooShort.count });
+  assert.deepEqual(selectVideoPacks([tooShort], query), { packs: [], filtered: tooShort.count });
+});
+
+test('validates optional video-pack maximum duration in old and new manifests', () => {
+  const pack = { file: `v-${'a'.repeat(20)}.bin`, flags: 1, bytes: 20, count: 1 };
+  const catalog = value => ({ format: videoFormat, sampleMs, count: 1, packs: [value] });
+  assert.doesNotThrow(() => validateVideoCatalog(catalog(pack)));
+  assert.doesNotThrow(() => validateVideoCatalog(catalog({ ...pack, maxDurationMs: 500 })));
+  for (const maxDurationMs of [null, 0, 1.5, '500', Infinity, 0xffffffff]) {
+    assert.throws(() => validateVideoCatalog(catalog({ ...pack, maxDurationMs })), /Videoindex/);
+  }
 });
 
 test('estimates modest playback changes near the end of a much longer video', () => {

@@ -1,4 +1,5 @@
-import { iterateVideoPack, sampleMs } from './video-format.mjs';
+import { videoRecords, sampleMs } from './video-delta.mjs';
+import { readVideoHashes } from './video-format.mjs';
 
 const anchorDistance = 11;
 const frameDistance = 12;
@@ -211,11 +212,27 @@ export function compareMatches(first, second) {
     first.startMs - second.startMs || (first.id ?? 0) - (second.id ?? 0);
 }
 
+function tooShortForQuery(durationMs, queryMs) {
+  return durationMs + sampleMs < queryMs * minRate;
+}
+
+export function selectVideoPacks(packs, query) {
+  const selected = [];
+  let filtered = 0;
+  for (const pack of packs) {
+    if (pack.maxDurationMs !== undefined && tooShortForQuery(pack.maxDurationMs, query.durationMs)) filtered += pack.count;
+    else selected.push(pack);
+  }
+  return { packs: selected, filtered };
+}
+
 export function rankVideoContainment(view, query, results, { limit = 36, excluded = 0, flags } = {}) {
   const pattern = query?.anchors ? query : prepareVideoQuery(query);
   if (!pattern || limit < 1) return results;
-  for (const { id, durationMs, hashes } of iterateVideoPack(view)) {
-    if (id === excluded || durationMs + sampleMs < pattern.durationMs * minRate) continue;
+  for (const record of videoRecords(view)) {
+    const { id, durationMs } = record;
+    if (id === excluded || tooShortForQuery(durationMs, pattern.durationMs)) continue;
+    const hashes = readVideoHashes(view, record);
     let best;
     for (const alignment of possibleAlignments(hashes, pattern, durationMs)) {
       const match = evaluateAlignment(hashes, pattern.frames, alignment);

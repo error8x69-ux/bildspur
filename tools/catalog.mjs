@@ -30,6 +30,7 @@ const packSize = 125000;
 const sharedPackSize = 50000;
 const archiveSectionCount = 64;
 const archiveIntervalMs = 500;
+const archiveVideoWorkers = 12;
 const cropBlobBytes = cropRowBytes - rowBytes;
 const cropWordCount = cropBlobBytes / Uint32Array.BYTES_PER_ELEMENT;
 const imagePath = /^\d{4}\/\d{2}\/\d{2}\/[A-Za-z0-9_-]+\.(?:jpe?g|png|webp|avif|bmp)$/i;
@@ -806,11 +807,12 @@ const videoActivity = new WeakMap();
 const videoMetadataSession = Symbol('videoMetadataSession');
 const videoMetadataLimit = 1024;
 const videoMetadataLifetime = 5 * minute;
+const cachedVideoBurst = 3;
 
 function getVideoActivity(db) {
   let activity = videoActivity.get(db);
   if (!activity) {
-    activity = { ids: new Set(), metadata: new Map(), requestAfter: 0 };
+    activity = { ids: new Set(), metadata: new Map(), requestAfter: 0, cachedStreak: 0, retryTurn: true };
     videoActivity.set(db, activity);
   }
   return activity;
@@ -836,6 +838,47 @@ function takeVideoMetadata(activity, access, id, now) {
   if (!metadata || metadata.session !== (access[videoMetadataSession] ?? access)) return undefined;
   activity.metadata.delete(id);
   if (metadata.expiresAt > now) return metadata;
+}
+
+function findCachedVideoJob(db, { ids, metadata }, access, now) {
+  const session = access[videoMetadataSession] ?? access;
+  const eligible = db.prepare('SELECT id, attempts, failure FROM video_jobs WHERE id = ? AND unavailable = 0 AND next_attempt_ms <= ?');
+  for (const [id, entry] of metadata) {
+    if (entry.expiresAt <= now) metadata.delete(id);
+    else if (entry.session === session && !ids.has(id)) {
+      const job = eligible.get(id, now);
+      if (job) return job;
+    }
+  }
+}
+
+function chooseVideoJob(db, activity, access, now, preferMetadata) {
+  const { ids, metadata } = activity;
+  const session = access[videoMetadataSession] ?? access;
+  function dueJob(retryOnly, oldestFirst, uncachedOnly = false) {
+    const limit = ids.size + (uncachedOnly ? metadata.size : 0) + 1;
+    const candidates = db.prepare(`SELECT id, attempts, failure FROM video_jobs
+      WHERE unavailable = 0 AND next_attempt_ms <= ? ${retryOnly ? 'AND next_attempt_ms > 0' : ''}
+      ORDER BY next_attempt_ms ${oldestFirst ? 'ASC' : 'DESC'}, id ${oldestFirst ? 'ASC' : 'DESC'} LIMIT ?`).iterate(now, limit);
+    for (const candidate of candidates) {
+      if (ids.has(candidate.id)) continue;
+      const entry = uncachedOnly && metadata.get(candidate.id);
+      if (entry?.session === session && entry.expiresAt > now) continue;
+      return candidate;
+    }
+  }
+  if (!preferMetadata) return dueJob(false, false);
+
+  const cached = activity.cachedStreak < cachedVideoBurst && findCachedVideoJob(db, activity, access, now);
+  if (cached) {
+    activity.cachedStreak++;
+    return cached;
+  }
+  activity.cachedStreak = 0;
+  // Give alternating turns to retries and the oldest uncached posts when fresh listings keep arriving.
+  const retry = activity.retryTurn && dueJob(true, true);
+  activity.retryTurn = !activity.retryTurn;
+  return retry || dueJob(false, true, true) || dueJob(false, true);
 }
 
 class VideoImportPaused extends Error {
@@ -1014,15 +1057,13 @@ async function importVideo(job, options) {
   return importVideoMedia(await readVideoPost(job.id, access, deadline, delay), options);
 }
 
-export async function drainVideoJob(db, { access, videoDecode = sampleVideo, deadline, delay = 250, now = Date.now } = {}) {
+export async function drainVideoJob(db, { access, videoDecode = sampleVideo, deadline, delay = 250, now = Date.now, preferMetadata = false } = {}) {
   videoSession(db, access);
   deadline?.throwIfAborted();
   const resumeAt = catalogImportResumeAt(db);
   if (resumeAt > now()) return { paused: true, resumeAt };
   const activity = getVideoActivity(db);
-  const job = db.prepare(`SELECT id, attempts, failure FROM video_jobs WHERE unavailable = 0 AND next_attempt_ms <= ?
-    ORDER BY next_attempt_ms DESC, id DESC LIMIT ?`).all(now(), activity.ids.size + 1)
-    .find(candidate => !activity.ids.has(candidate.id));
+  const job = chooseVideoJob(db, activity, access, now(), preferMetadata);
   if (!job) return { idle: true };
   activity.ids.add(job.id);
   try {
@@ -1288,6 +1329,7 @@ export function exportSharedVideoCatalog(db, out) {
   const packs = [];
   let rows = [];
   let packBytes = 0;
+  let maxDurationMs = 0;
   let activeFlags;
   let activeShard;
   function finishPack() {
@@ -1295,9 +1337,11 @@ export function exportSharedVideoCatalog(db, out) {
     const bytes = encodeVideoPack(rows);
     const file = packName(bytes, 'v');
     writeCatalogPack(out, file, bytes);
-    packs.push({ file, count: rows.length, flags: activeFlags, minId: rows.at(-1).id, maxId: rows[0].id, bytes: bytes.byteLength });
+    packs.push({ file, count: rows.length, flags: activeFlags, minId: rows.at(-1).id, maxId: rows[0].id,
+      bytes: bytes.byteLength, maxDurationMs });
     rows = [];
     packBytes = 0;
+    maxDurationMs = 0;
   }
 
   let manifest;
@@ -1311,6 +1355,7 @@ export function exportSharedVideoCatalog(db, out) {
       activeShard = shard;
       rows.push({ id: row.id, durationMs: row.duration_ms, hashes: decodeHashBlob(row.hashes) });
       packBytes += bytes;
+      maxDurationMs = Math.max(maxDurationMs, row.duration_ms);
     }
     finishPack();
     const state = checkpoint(db, 'scan');
@@ -1409,7 +1454,8 @@ async function readSession(cookieStdin) {
   });
 }
 
-export async function runVideoWorker(db, { access, deadline, pages, seconds, verified = false, delay, videoDecode, externalProducer, videoJobs, workers = 2 }) {
+export async function runVideoWorker(db, { access, deadline, pages, seconds, verified = false, delay, videoDecode, externalProducer, videoJobs,
+  workers = 2, preferMetadata = false }) {
   const logPause = resumeAt => console.log(`Videoimport pausiert bis ${new Date(resumeAt).toISOString()}.`);
   const resumeAt = catalogImportResumeAt(db);
   if (resumeAt > Date.now()) {
@@ -1483,7 +1529,7 @@ export async function runVideoWorker(db, { access, deadline, pages, seconds, ver
   let outcomes;
   try {
     outcomes = await Promise.allSettled([discover(), drainVideoQueue(db, {
-      access, deadline, videoDecode, workers, ...pace,
+      access, deadline, videoDecode, workers, preferMetadata, ...pace,
       waitForWork: () => !pausedUntil && (discovering || externalActive) ? nextWork.promise : undefined,
       shouldStop: () => Boolean(pausedUntil),
       onResult(result) {
@@ -1591,7 +1637,7 @@ export async function runArchiveImport(db, {
 
 async function runArchiveCrawlers(db, { access, decode, videoDecode, deadline, pages, seconds, videoPages, archiveWorkers, report }) {
   const plan = pages ? planArchiveSections(db, archiveWorkers) : { sections: [] };
-  report(`${2 + plan.sections.length} Archivcrawler für ältere, mittlere und neuere Beiträge. Vier Videocrawler indexieren parallel.`);
+  report(`${2 + plan.sections.length} Archivcrawler für ältere, mittlere und neuere Beiträge. ${archiveVideoWorkers} Videocrawler indexieren parallel.`);
   const legacyVideoGap = (checkpoint(db, 'scan').skippedVideos ?? 0) > 0 && !archiveCoverage(db, checkpoint(db, 'video_feed')).historyComplete;
   const videoJobs = new EventTarget();
   let queuedByArchive = 0;
@@ -1616,7 +1662,7 @@ async function runArchiveCrawlers(db, { access, decode, videoDecode, deadline, p
   const crawlers = Promise.allSettled(sweeps);
   const videos = runVideoWorker(db, {
     access, deadline, pages: videoPages ?? (legacyVideoGap ? 100 : 0), seconds, delay: 0,
-    verified: true, externalProducer: crawlers, videoJobs, videoDecode, workers: 4,
+    verified: true, externalProducer: crawlers, videoJobs, videoDecode, workers: archiveVideoWorkers, preferMetadata: true,
   });
   const [crawlOutcomes, videoOutcomes] = await Promise.all([crawlers, Promise.allSettled([videos])]);
   const outcomes = [...crawlOutcomes, ...videoOutcomes];

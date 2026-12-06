@@ -15,10 +15,11 @@ test('one verified, paced session indexes both archive ends and videos without a
     const both = Promise.withResolvers();
     const verification = [];
     const requestStarts = [];
+    const reports = [];
     let feeds = 0;
     let ascendingFeeds = 0;
     await runArchiveImport(db, {
-      session: 'archive-test', pages: 1, seconds: 8, report() {},
+      session: 'archive-test', pages: 1, seconds: 8, report: line => reports.push(line),
       decode(bytes) {
         assert.deepEqual(bytes, media);
         return { data: Buffer.from([12, 31, 99, 255]), info: { width: 1, height: 1 } };
@@ -60,6 +61,7 @@ test('one verified, paced session indexes both archive ends and videos without a
     });
 
     assert.deepEqual(verification, ['age', 'categories']);
+    assert.ok(reports.some(line => line.includes('12 Videocrawler')));
     assert.ok(requestStarts.slice(1).every((start, index) => start - requestStarts[index] >= 490));
     assert.equal(feeds, 2);
     assert.equal(ascendingFeeds, 1);

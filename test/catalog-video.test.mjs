@@ -66,6 +66,7 @@ test('shared collection keeps image and video rows separate and exports category
     for (const pack of index.packs) {
       const buffer = readFileSync(join(dir, pack.file));
       assert.equal(buffer.length, pack.bytes);
+      assert.equal(pack.maxDurationMs, sample.durationMs);
       assert.equal(pack.file, `v-${createHash('sha256').update(buffer).digest('hex').slice(0, 20)}.bin`);
       const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
       assert.deepEqual([...iterateVideoPack(view)], [{ id: pack.maxId, durationMs: sample.durationMs, hashes: frames }]);
@@ -354,6 +355,7 @@ test('the v3 upgrade preserves existing fingerprints and independently finds old
     assert.equal(index.coverage.oldestId, 60);
     assert.equal(index.coverage.pendingVideos, 1);
     assert.equal(index.count, 2);
+    assert.equal(index.packs.find(pack => pack.minId <= 96 && pack.maxId >= 96).maxDurationMs, largeSample.durationMs);
     db.close();
     db = openCatalog(path, { shared: true });
     assert.equal(db.prepare('SELECT COUNT(*) AS count FROM videos').get().count, 2);
@@ -434,6 +436,42 @@ test('an unchanged exact-video lookup does not download the failed cached rendit
     assert.deepEqual(await drainVideoJob(db, { access, delay: 0, videoDecode: async () => null }),
       { id: item.id, unavailable: true, retry: false, reason: 'decode' });
     assert.deepEqual(requests, ['feed', 'media', 'post']);
+  } finally { db.close(); }
+});
+
+test('archival video claims reuse fresh listings while serving retries and uncached posts', async () => {
+  const db = openCatalog(':memory:', { shared: true });
+  let now = Date.now();
+  const listed = Array.from({ length: 8 }, (_, index) => post(101 + index, 1, 'mp4'));
+  const backlog = [post(300, 1, 'mp4'), post(210, 1, 'mp4')];
+  const lookups = [];
+  const access = {
+    async feed(url) {
+      const id = Number(url.searchParams.get('id'));
+      if (id) lookups.push(id);
+      return Response.json({ items: id ? backlog.filter(item => item.id === id) : listed, atEnd: true });
+    },
+    async image() { return new Response(Uint8Array.of(1)); },
+  };
+  const options = { access, now: () => now, preferMetadata: true, delay: 0, videoDecode: async () => sample };
+  try {
+    const insert = db.prepare('INSERT INTO video_jobs(id,flags,attempts,next_attempt_ms) VALUES (?,?,?,?)');
+    insert.run(300, 1, 0, 0);
+    insert.run(210, 1, 1, now - 1);
+    assert.equal((await discoverVideoPage(db, options)).queued, 8);
+    db.prepare('UPDATE video_jobs SET next_attempt_ms = ? WHERE id = 108').run(now + 1000);
+    const indexed = [];
+    for (let count = 0; count < 9; count++) {
+      const result = await drainVideoJob(db, options);
+      assert.equal(result.indexed, true);
+      indexed.push(result.id);
+    }
+    assert.deepEqual(indexed, [101, 102, 103, 210, 104, 105, 106, 300, 107]);
+    assert.deepEqual(await drainVideoJob(db, options), { idle: true });
+    now += 1000;
+    assert.deepEqual(await drainVideoJob(db, options), { id: 108, indexed: true });
+    assert.deepEqual(lookups, [210, 300]);
+    assert.ok(!JSON.stringify(db.prepare('SELECT value FROM state').all()).includes(listed[0].image));
   } finally { db.close(); }
 });
 

@@ -1,10 +1,11 @@
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { cropRowBytes, format, rowBytes } from '../site/fingerprint.mjs';
 import { packTransportUrl, readIndexBytes, transportName, validGzipSize } from '../site/pack-transport.mjs';
 import { decodeVideoDelta } from '../site/video-delta.mjs';
@@ -18,11 +19,13 @@ const stagedCatalogBranch = `${catalogBranch}-staged`;
 const catalogFile = 'catalog.json';
 const catalogFormat = 'bildspur-published-index-1';
 const shardLimit = 320 * 1024 ** 2;
+const publishConcurrency = 3;
 const pageLimit = 1_000_000_000;
 const branchPrefix = 'refs/heads/';
 const mountPattern = /^bildspur-data-(?:image|video)-[0-7]$/;
 const revisionPattern = /^[a-f0-9]{40}$/;
 const repositoryPattern = /^([a-z\d][a-z\d-]{0,38})\/((?!\.{1,2}$)[a-z\d_.-]{1,100})$/i;
+const exec = promisify(execFile);
 
 const catalogs = [
   { directory: 'index-data', kind: 'image', filePattern: /^p-([a-f0-9]{20})\.bin$/ },
@@ -108,20 +111,29 @@ export function gitStore(path, remote) {
     GIT_TERMINAL_PROMPT: '0',
     GIT_LFS_SKIP_SMUDGE: '1',
   };
+  const settings = [`--git-dir=${path}`, '-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential'];
+  const options = { encoding: 'utf8', windowsHide: true, timeout: 5 * 60 * 1000, maxBuffer: 8 * 1024 ** 2 };
   function run(args, action, { input, index, configure = true } = {}) {
-    const settings = configure ? [`--git-dir=${path}`, '-c', 'credential.helper=',
-      '-c', 'credential.helper=!gh auth git-credential'] : [];
-    const result = spawnSync('git', [...settings, ...args], {
+    const result = spawnSync('git', [...(configure ? settings : []), ...args], {
+      ...options,
       env: { ...process.env, ...identity, ...(index ? { GIT_INDEX_FILE: index } : {}) },
-      input, encoding: 'utf8', windowsHide: true, timeout: 5 * 60 * 1000, maxBuffer: 8 * 1024 ** 2,
+      input,
     });
     if (result.status !== 0) throw new Error(`Git ist fehlgeschlagen: ${action}.`);
     return result.stdout.trim();
   }
+  async function network(args, action) {
+    try {
+      const { stdout } = await exec('git', [...settings, ...args], { ...options, env: { ...process.env, ...identity } });
+      return stdout.trim();
+    } catch {
+      throw new Error(`Git ist fehlgeschlagen: ${action}.`);
+    }
+  }
   run(['init', '--bare', '--object-format=sha1', path], 'temporäres Paket-Repository anlegen', { configure: false });
   return {
-    refs() {
-      const output = run(['ls-remote', '--heads', remote, `${branchPrefix}bildspur-data-*`], 'Indexzweige lesen');
+    async refs() {
+      const output = await network(['ls-remote', '--heads', remote, `${branchPrefix}bildspur-data-*`], 'Indexzweige lesen');
       return new Map(output ? output.split(/\r?\n/).map(line => {
         const [revision, ref] = line.split('\t');
         return [ref.slice(branchPrefix.length), revision];
@@ -140,17 +152,17 @@ export function gitStore(path, remote) {
       // Reusing the same tree also reuses its commit and raw URLs.
       return run(['commit-tree', tree, '-m', 'Bildspur-Indexpakete'], 'Indexrevision erzeugen');
     },
-    read(name, revision, file) {
-      run(['fetch', '--depth=1', '--no-tags', remote, `${branchPrefix}${name}`], 'veröffentlichten Indexstand laden');
+    async read(name, revision, file) {
+      await network(['fetch', '--depth=1', '--no-tags', remote, `${branchPrefix}${name}`], 'veröffentlichten Indexstand laden');
       return run(['show', `${revision}:${file}`], 'veröffentlichten Indexstand lesen');
     },
-    retain(source, target, revision, previous) {
-      run(['fetch', '--depth=1', '--no-tags', remote, `${branchPrefix}${source}`], 'aktuelle Revision zur Sicherung lesen');
-      this.push(target, revision, previous);
+    async retain(source, target, revision, previous) {
+      await network(['fetch', '--depth=1', '--no-tags', remote, `${branchPrefix}${source}`], 'aktuelle Revision zur Sicherung lesen');
+      await this.push(target, revision, previous);
     },
-    push(name, revision, previous) {
+    async push(name, revision, previous) {
       const ref = `${branchPrefix}${name}`;
-      run(['push', `--force-with-lease=${ref}:${previous ?? ''}`, remote, `${revision}:${ref}`], `Indexzweig ${name} schreiben`);
+      await network(['push', `--force-with-lease=${ref}:${previous ?? ''}`, remote, `${revision}:${ref}`], `Indexzweig ${name} schreiben`);
     },
   };
 }
@@ -196,13 +208,13 @@ function revisionRef(refs, name, revision) {
   return [name, `${name}-pages`, `${name}-previous`, `${name}-last`].find(ref => refs.get(ref) === revision);
 }
 
-function retainPagesRevision(git, refs, name, revision) {
+async function retainPagesRevision(git, refs, name, revision) {
   const fallback = `${name}-pages`;
   const previous = refs.get(fallback);
-  if (revision && revision !== previous) git.retain(revisionRef(refs, name, revision), fallback, revision, previous);
+  if (revision && revision !== previous) await git.retain(revisionRef(refs, name, revision), fallback, revision, previous);
 }
 
-function retainRollingRevisions(git, refs, name, live) {
+async function retainRollingRevisions(git, refs, name, live) {
   const previous = `${name}-previous`;
   const last = `${name}-last`;
   const backup = refs.get(previous);
@@ -211,9 +223,9 @@ function retainRollingRevisions(git, refs, name, live) {
   const recent = refs.get(last);
   // Keep the prior live revision for browsers that loaded the preceding directory.
   if (backup && source !== last && recent !== backup) {
-    git.retain(previous, last, backup, recent);
+    await git.retain(previous, last, backup, recent);
   }
-  git.retain(source, previous, live, backup);
+  await git.retain(source, previous, live, backup);
 }
 
 async function verifyRemote(url, site, request, wait, check, description) {
@@ -250,11 +262,11 @@ async function publishCatalog(git, refs, scratch, state, images, videos, site, r
   if (revision !== previous) {
     const url = new URL(`https://raw.githubusercontent.com/${state.repository}/${revision}/${catalogFile}`);
     const staged = refs.get(stagedCatalogBranch);
-    if (revision !== staged) git.push(stagedCatalogBranch, revision, staged);
+    if (revision !== staged) await git.push(stagedCatalogBranch, revision, staged);
     await verifyRemote(url, site, request, wait, async response => {
       if (await response.text() !== content) throw new Error('Das öffentliche Indexverzeichnis hat sich verändert');
     }, catalogBranch);
-    git.push(catalogBranch, revision, previous);
+    await git.push(catalogBranch, revision, previous);
   }
   return revision;
 }
@@ -287,11 +299,11 @@ export async function publishIndex({
       const active = await deployedMounts(pages, repository, request);
       const remote = `https://github.com/${repository}.git`;
       git = makeStore(resolve(scratch, 'refs.git'), remote);
-      refs = git.refs();
+      refs = await git.refs();
       const previousCatalog = refs.get(catalogBranch);
       let live = active;
       if (previousCatalog) {
-        const snapshot = JSON.parse(git.read(catalogBranch, previousCatalog, catalogFile));
+        const snapshot = JSON.parse(await git.read(catalogBranch, previousCatalog, catalogFile));
         if (snapshot?.format !== catalogFormat) throw new Error('Das veröffentlichte Indexverzeichnis ist ungültig.');
         live = storageMounts(snapshot.storage, repository);
       }
@@ -300,21 +312,30 @@ export async function publishIndex({
           throw new Error(`Die veröffentlichte Indexrevision ${name} ist im Daten-Repository nicht gesichert.`);
         }
       }
-      for (const [name, shard] of shards) {
+      async function publishShard([name, shard]) {
         const path = resolve(scratch, `${name}.git`);
         try {
           const git = makeStore(path, remote);
           const revision = git.prepare(name, shard.files);
           const head = refs.get(name);
           if (head !== revision) {
-            retainPagesRevision(git, refs, name, active[name]);
-            retainRollingRevisions(git, refs, name, live[name]);
-            git.push(name, revision, head);
+            await retainPagesRevision(git, refs, name, active[name]);
+            await retainRollingRevisions(git, refs, name, live[name]);
+            await git.push(name, revision, head);
           }
-          mounts[name] = revision;
+          return revision;
         } finally {
           removeTemporaryDirectory(path, scratch, name);
         }
+      }
+      const entries = [...shards];
+      for (let offset = 0; offset < entries.length; offset += publishConcurrency) {
+        const batch = entries.slice(offset, offset + publishConcurrency);
+        // Finish in-flight operations before cleaning up the staging directory on error.
+        const results = await Promise.allSettled(batch.map(publishShard));
+        const failure = results.find(result => result.status === 'rejected');
+        if (failure) throw failure.reason;
+        for (const [index, [name]] of batch.entries()) mounts[name] = results[index].value;
       }
       await Promise.all([...shards.values()].map(({ files: shardFiles }) => {
         const smallest = shardFiles.reduce((first, second) => first.bytes <= second.bytes ? first : second);

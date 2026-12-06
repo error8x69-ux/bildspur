@@ -21,7 +21,7 @@ function mergeMatches(best, incoming, position, compare) {
   best.splice(0, best.length, ...ranked.slice(0, resultLimit));
 }
 
-export async function scanIndexPacks(packs, { load, rank, compare, priorityFile, onProgress }) {
+export async function scanIndexPacks(packs, { searchPack, openLane, compare, priorityFile, onProgress }) {
   const queue = packs.map((pack, position) => ({ pack, position }));
   const priority = priorityFile ? queue.findIndex(({ pack }) => pack.file === priorityFile) : -1;
   if (priority > 0) queue.unshift(...queue.splice(priority, 1));
@@ -38,18 +38,24 @@ export async function scanIndexPacks(packs, { load, rank, compare, priorityFile,
   };
 
   async function lane() {
-    while (next < queue.length) {
-      const { pack, position } = queue[next++];
-      try {
-        const view = await load(pack);
-        // A pack's first 36 distinct IDs suffice: every lower row already has 36 better IDs in that pack alone.
-        mergeMatches(best, rank(view, pack, resultLimit), position, compare);
-        scanned += pack.count;
-      } catch (error) {
-        firstPackError ??= error;
-        skipped += pack.count;
+    const worker = openLane?.();
+    try {
+      while (next < queue.length) {
+        const { pack, position } = queue[next++];
+        try {
+          // A pack's first 36 distinct IDs suffice: every lower row already has 36 better IDs in that pack alone.
+          const search = priorityFile && pack.file === priorityFile ? searchPack : worker?.search ?? searchPack;
+          const matches = await search(pack, resultLimit);
+          mergeMatches(best, matches, position, compare);
+          scanned += pack.count;
+        } catch (error) {
+          firstPackError ??= error;
+          skipped += pack.count;
+        }
+        progressTimer ??= setTimeout(report, progressInterval);
       }
-      progressTimer ??= setTimeout(report, progressInterval);
+    } finally {
+      worker?.close();
     }
   }
 

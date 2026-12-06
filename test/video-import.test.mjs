@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { access, readFile } from 'node:fs/promises';
+import { availableParallelism } from 'node:os';
 import { dirname } from 'node:path';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { videoFrameHash, videoFrameSize } from '../site/video-format.mjs';
 import { RetryableVideoError, requireVideoTools, sampleVideo } from '../tools/video-import.mjs';
 
@@ -26,6 +28,49 @@ function childProcess(chunks, { code = 0, signal = null, stderr = '' } = {}) {
   child.kill = () => child.emit('close', null, 'SIGTERM');
   return child;
 }
+
+test('video sampling caps probe and decoder work and removes aborted waiters', { timeout: 5000 }, async () => {
+  const limit = Math.min(4, availableParallelism());
+  const full = Promise.withResolvers();
+  const unblock = Promise.withResolvers();
+  const abort = new AbortController();
+  const stopped = new Error('Das wartende Video wurde abgebrochen.');
+  let active = 0;
+  let peak = 0;
+  let probes = 0;
+  const options = {
+    async run() {
+      probes++;
+      active++;
+      peak = Math.max(peak, active);
+      if (active === limit) full.resolve();
+      await unblock.promise;
+      return { stdout: JSON.stringify({ streams: [{ duration: 1 }] }) };
+    },
+    start() {
+      const child = childProcess([makeFrame(0)]);
+      child.once('close', () => { active--; });
+      return child;
+    },
+  };
+  const sample = (deadline) => sampleVideo(new Response(Uint8Array.of(1)), 'mp4', { ...options, deadline });
+  const tasks = Array.from({ length: limit }, () => sample());
+  try {
+    await full.promise;
+    tasks.push(sample(), sample());
+    const discarded = assert.rejects(sample(abort.signal), error => error === stopped);
+    await nextTurn();
+    abort.abort(stopped);
+    await discarded;
+    assert.equal(probes, limit);
+  } finally {
+    unblock.resolve();
+    await Promise.all(tasks);
+  }
+  assert.equal(peak, limit);
+  assert.equal(probes, limit + 2);
+  assert.equal(active, 0);
+});
 
 test('streamed video sampling uses local FFmpeg input, a stable phase and no stored media', async () => {
   const blank = Buffer.alloc(videoFrameSize ** 2 * 4);

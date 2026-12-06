@@ -1,6 +1,7 @@
 import { loadVideoPack } from './video-format.mjs';
-import { compareMatches, prepareVideoQuery, rankVideoContainment } from './video-match.mjs';
+import { compareMatches, prepareVideoQuery, rankVideoContainment, selectVideoPacks } from './video-match.mjs';
 import { scanIndexPacks } from './pack-search.mjs';
+import { packSearchLanes } from './parallel-search.mjs';
 
 self.addEventListener('message', async ({ data: { query, packs, excluded = 0 } }) => {
   let results = [];
@@ -9,17 +10,22 @@ self.addEventListener('message', async ({ data: { query, packs, excluded = 0 } }
   try {
     const prepared = prepareVideoQuery(query);
     if (!prepared) throw new Error('Der Clip braucht mindestens vier nutzbare Einzelbilder mit unterscheidbaren Bildinhalten.');
-    const coverage = await scanIndexPacks(packs, {
-      load: loadVideoPack,
-      rank: (view, pack, limit) => rankVideoContainment(view, prepared, [], { excluded, flags: pack.flags, limit }),
+    const { packs: selected, filtered } = selectVideoPacks(packs, prepared);
+    const searchPack = async (pack, limit) =>
+      rankVideoContainment(await loadVideoPack(pack), prepared, [], { excluded, flags: pack.flags, limit });
+    const coverage = await scanIndexPacks(selected, {
+      searchPack,
+      openLane: packSearchLanes(selected, { medium: 'video', query: prepared, excluded }, searchPack),
       compare: compareMatches,
       onProgress: update => {
-        ({ scanned, skipped, results } = update);
+        ({ skipped, results } = update);
+        scanned = update.scanned + filtered;
         self.postMessage({ type: 'progress', processed: scanned + skipped, results });
       },
     });
-    ({ scanned, skipped, results } = coverage);
-    if (!scanned) throw new Error('Kein Video-Indexpaket konnte gelesen werden.');
+    ({ skipped, results } = coverage);
+    scanned = coverage.scanned + filtered;
+    if (!scanned || (selected.length && !coverage.scanned)) throw new Error('Kein Video-Indexpaket konnte gelesen werden.');
     self.postMessage({ type: 'done', scanned, skipped, missing: skipped > 0, results });
   } catch (error) {
     self.postMessage({ type: 'error', message: error.message, scanned, results });

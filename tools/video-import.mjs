@@ -1,7 +1,8 @@
 import { execFile, spawn } from 'node:child_process';
+import { addAbortListener } from 'node:events';
 import { createWriteStream } from 'node:fs';
 import { mkdtemp, rmdir, unlink } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -12,6 +13,36 @@ const runExecutable = promisify(execFile);
 const frameBytes = videoFrameSize ** 2 * 4;
 const frameRate = 1000 / sampleMs;
 const resourceError = /out of memory|allocat(?:e|ion)|temporarily unavailable|no space left|input\/output error|permission denied/i;
+const decodeConcurrency = Math.min(4, availableParallelism());
+const decodeQueue = [];
+let activeDecodes = 0;
+
+function releaseDecodeSlot() {
+  const next = decodeQueue.shift();
+  if (!next) {
+    activeDecodes--;
+    return;
+  }
+  next.listener?.[Symbol.dispose]();
+  next.resolve(releaseDecodeSlot);
+}
+
+function reserveDecodeSlot(signal) {
+  signal?.throwIfAborted();
+  if (activeDecodes < decodeConcurrency) {
+    activeDecodes++;
+    return Promise.resolve(releaseDecodeSlot);
+  }
+  return new Promise((resolve, reject) => {
+    const waiting = { resolve };
+    waiting.listener = signal && addAbortListener(signal, () => {
+      const position = decodeQueue.indexOf(waiting);
+      if (position !== -1) decodeQueue.splice(position, 1);
+      reject(signal.reason);
+    });
+    decodeQueue.push(waiting);
+  });
+}
 
 export class RetryableVideoError extends Error {
   constructor(message, options) {
@@ -127,10 +158,14 @@ export async function sampleVideo(response, extension, { deadline, run = runExec
     await pipeline(Readable.fromWeb(response.body), createWriteStream(path, { flags: 'wx', mode: 0o600 }), { signal: deadline });
     const inputOptions = ['-protocol_whitelist', 'file,pipe', '-f', extension === 'mp4' ? 'mov' : 'matroska'];
     if (extension === 'mp4') inputOptions.push('-enable_drefs', '0');
-    const video = await probeVideo(path, inputOptions, run, deadline);
-    if (!video) return null;
-    const hashes = await decodeVideo(path, inputOptions, start, deadline);
-    return hashes ? { durationMs: video.durationMs || hashes.length / 2 * sampleMs, hashes } : null;
+    const release = await reserveDecodeSlot(deadline);
+    try {
+      deadline?.throwIfAborted();
+      const video = await probeVideo(path, inputOptions, run, deadline);
+      if (!video) return null;
+      const hashes = await decodeVideo(path, inputOptions, start, deadline);
+      return hashes ? { durationMs: video.durationMs || hashes.length / 2 * sampleMs, hashes } : null;
+    } finally { release(); }
   } catch (error) {
     deadline?.throwIfAborted();
     if (error instanceof RetryableVideoError) throw error;

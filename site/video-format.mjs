@@ -11,6 +11,7 @@ export { maxVideoFrames, maxVideoPackBytes, sampleMs };
 
 const root = new URL('./video-index-data/', import.meta.url);
 const packName = /^v-([0-9a-f]{20})\.bin$/;
+const nativeLittleEndian = new Uint8Array(Uint16Array.of(1).buffer)[0] === 1;
 
 export function videoFrameHash(rgba) {
   if (rgba.length !== videoFrameSize ** 2 * 4) throw new Error('Das Videoframe ist unvollständig.');
@@ -48,13 +49,23 @@ export function encodeVideoPack(rows) {
   return new Uint8Array(view.buffer);
 }
 
+export function readVideoHashes(view, { frames, offset }, copy = false) {
+  const start = view.byteOffset + offset;
+  if (nativeLittleEndian && start % Uint32Array.BYTES_PER_ELEMENT === 0) {
+    const hashes = new Uint32Array(view.buffer, start, frames * 2);
+    return copy ? hashes.slice() : hashes;
+  }
+  const hashes = new Uint32Array(frames * 2);
+  for (let word = 0; word < hashes.length; word++) {
+    hashes[word] = view.getUint32(offset + word * 4, true);
+  }
+  return hashes;
+}
+
 export function* iterateVideoPack(view) {
-  for (const { id, durationMs, frames, offset } of videoRecords(view)) {
-    const hashes = new Uint32Array(frames * 2);
-    for (let word = 0; word < hashes.length; word++) {
-      hashes[word] = view.getUint32(offset + word * 4, true);
-    }
-    yield { id, durationMs, hashes };
+  for (const record of videoRecords(view)) {
+    const { id, durationMs } = record;
+    yield { id, durationMs, hashes: readVideoHashes(view, record, true) };
   }
 }
 
@@ -68,7 +79,8 @@ export function validateVideoCatalog(data, indexRoot = root) {
       !Array.isArray(data.packs) || data.packs.length > 4096 ||
       !data.packs.every(pack => packName.test(pack?.file) && isPr0Flags(pack.flags) && Number.isInteger(pack.count) &&
         pack.count > 0 && Number.isInteger(pack.bytes) && pack.bytes >= pack.count * (recordBytes + frameBytes) &&
-        pack.bytes <= maxVideoPackBytes && validVideoTransport(pack, indexRoot)) ||
+        pack.bytes <= maxVideoPackBytes && validVideoTransport(pack, indexRoot) &&
+        (pack.maxDurationMs === undefined || validVideo(1, pack.maxDurationMs, 1))) ||
       new Set(data.packs.map(pack => pack.file)).size !== data.packs.length ||
       data.packs.reduce((count, pack) => count + pack.count, 0) !== data.count) {
     throw new Error('Der Videoindex hat ein ungültiges Format.');
@@ -114,8 +126,8 @@ export async function findVideoByPostId(id, manifest) {
   for (const pack of manifest.packs) {
     if ((Number.isInteger(pack.minId) && id < pack.minId) || (Number.isInteger(pack.maxId) && id > pack.maxId)) continue;
     const view = await loadVideoPack(pack);
-    for (const video of iterateVideoPack(view)) {
-      if (video.id === id) return video;
+    for (const record of videoRecords(view)) {
+      if (record.id === id) return { id, durationMs: record.durationMs, hashes: readVideoHashes(view, record, true) };
     }
   }
   return null;
