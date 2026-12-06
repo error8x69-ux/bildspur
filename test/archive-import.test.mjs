@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { catalogImportResumeAt, exportSharedCatalog, openCatalog, runArchiveImport } from '../tools/catalog.mjs';
 
-test('one verified session indexes both archive ends and videos without a duplicate feed', { timeout: 8000 }, async () => {
+test('one verified, paced session indexes both archive ends and videos without a duplicate feed', { timeout: 12000 }, async () => {
   const db = openCatalog(':memory:', { shared: true });
   try {
     const item = { id: 101, image: '2026/12/06/new.jpg', flags: 1, created: 101 };
@@ -14,10 +14,11 @@ test('one verified session indexes both archive ends and videos without a duplic
     const media = Buffer.from([8, 3, 5]);
     const both = Promise.withResolvers();
     const verification = [];
+    const requestStarts = [];
     let feeds = 0;
     let ascendingFeeds = 0;
     await runArchiveImport(db, {
-      session: 'archive-test', pages: 1, seconds: 5, report() {},
+      session: 'archive-test', pages: 1, seconds: 8, report() {},
       decode(bytes) {
         assert.deepEqual(bytes, media);
         return { data: Buffer.from([12, 31, 99, 255]), info: { width: 1, height: 1 } };
@@ -28,6 +29,7 @@ test('one verified session indexes both archive ends and videos without a duplic
         return { durationMs: 2000, hashes: Uint32Array.of(12, 31) };
       },
       async request(value, { signal }) {
+        requestStarts.push(performance.now());
         const url = new URL(value);
         switch (url.pathname) {
           case '/api/user/ageVerified':
@@ -58,6 +60,7 @@ test('one verified session indexes both archive ends and videos without a duplic
     });
 
     assert.deepEqual(verification, ['age', 'categories']);
+    assert.ok(requestStarts.slice(1).every((start, index) => start - requestStarts[index] >= 490));
     assert.equal(feeds, 2);
     assert.equal(ascendingFeeds, 1);
     assert.deepEqual(db.prepare('SELECT id FROM features ORDER BY id').all().map(row => row.id), [1, 4, item.id]);
@@ -69,7 +72,7 @@ test('one verified session indexes both archive ends and videos without a duplic
   } finally { db.close(); }
 });
 
-test('eight sections cover sparse archive IDs exactly once and only then declare coverage complete', { timeout: 24000 }, async () => {
+test('eight sections cover sparse archive IDs exactly once and only then declare coverage complete', { timeout: 34000 }, async () => {
   const db = openCatalog(':memory:', { shared: true });
   const out = mkdtempSync(join(tmpdir(), 'bildspur-sections-'));
   const items = [1, 1000, 1001, 2000, 2001, 3000, 3001, 4000, 4001, 5000,
@@ -82,7 +85,7 @@ test('eight sections cover sparse archive IDs exactly once and only then declare
   db.prepare('INSERT INTO state(name, value) VALUES (?,?)').run('scan', JSON.stringify(feed));
   try {
     await runArchiveImport(db, {
-      session: 'archive-test', pages: 1, videoPages: 0, archiveWorkers: 8, seconds: 18, report() {},
+      session: 'archive-test', pages: 1, videoPages: 0, archiveWorkers: 8, seconds: 28, report() {},
       decode: () => ({ data: Buffer.from([12, 31, 99, 255]), info: { width: 1, height: 1 } }),
       async request(value) {
         const url = new URL(value);

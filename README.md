@@ -22,6 +22,8 @@ Bild- und Videofunde kommen aus denselben Archivseiten. Nach der Prüfung einer 
 
 Der manuelle Lauf kann das Importtempo messen. Nach Ablauf einer von pr0gramm vorgegebenen Pause arbeitet er sechs Minuten mit zwei und anschließend acht Minuten mit drei Anfragestarts pro Sekunde. Die Messung endet beim ersten HTTP 429. Die Ergebnisse stehen im Protokoll des Importjobs.
 
+Der reguläre Archivimport startet vorerst höchstens zwei Anfragen pro Sekunde. Im ersten Tempotest lief diese Stufe vollständig durch. Bei drei Starts pro Sekunde wurde nach etwa fünfeinhalb Minuten eine erneute Pause fällig.
+
 ## Lokal starten
 
 Mit Node.js 24 oder neuer läuft die Vorschau ohne Paketinstallation.

@@ -48,15 +48,16 @@ plan=$(node tools/import-plan.mjs "$db")
 read -r first image_state resume_at <<< "$plan"
 if [[ "$first" == paused ]]; then
   printf 'pr0gramm-Import pausiert bis %s.\n' "$resume_at"
-  if [[ "$rate_probe" != true ]]; then exit 0; fi
+  if [[ "$event" != workflow_dispatch || "$mode" != shared ]]; then exit 0; fi
   resume_seconds=$(date -u -d "$resume_at" +%s)
   wait_seconds=$((resume_seconds - $(date -u +%s) + 1))
   if (( wait_seconds > 3660 )); then
-    echo 'Die vorgegebene Wartezeit überschreitet das Zeitbudget des Importtempo-Tests.' >&2
-    exit 1
+    echo '::warning::Die gespeicherte Pause überschreitet das Wartebudget. Dieser Lauf setzt den Archivimport aus.'
+    if [[ "$rate_probe" == true ]]; then exit 1; fi
+    exit 0
   fi
   if (( wait_seconds > 0 )); then
-    echo 'Der Importtempo-Test startet nach Ablauf der Wartezeit.'
+    echo 'Der Archivimport startet nach Ablauf der Wartezeit.'
     sleep "$wait_seconds"
   fi
 fi

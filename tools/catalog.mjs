@@ -29,6 +29,7 @@ const sharedSchema = 3;
 const packSize = 125000;
 const sharedPackSize = 50000;
 const archiveSectionCount = 64;
+const archiveIntervalMs = 500;
 const cropBlobBytes = cropRowBytes - rowBytes;
 const cropWordCount = cropBlobBytes / Uint32Array.BYTES_PER_ELEMENT;
 const imagePath = /^\d{4}\/\d{2}\/\d{2}\/[A-Za-z0-9_-]+\.(?:jpe?g|png|webp|avif|bmp)$/i;
@@ -1120,10 +1121,10 @@ function planArchiveSections(db, target) {
   }
 }
 
-function archiveCoverage(db, descending) {
+function archiveCoverage(db, descending, certifiedPrefix = 0) {
   const ascending = checkpoint(db, 'scan_from_oldest');
   const { sections = [] } = checkpoint(db, 'archive_sections');
-  let oldestFirstThroughId = ascending.newest ?? 0;
+  let oldestFirstThroughId = Math.max(ascending.newest ?? 0, certifiedPrefix);
   let activeArchiveSections = 0;
   for (const section of sections) {
     const state = checkpoint(db, section.name);
@@ -1259,19 +1260,21 @@ function videoArchiveCoverage(db, scan, discovery) {
   const joined = previous && previous.newest >= head.lower - 1;
   const oldest = joined ? Math.min(head.oldest ?? head.newest, previous.oldest ?? previous.newest) : head?.oldest;
   const lower = joined ? Math.min(head.lower, previous.lower) : head?.lower;
-  const coverage = archiveCoverage(db, { newest: head?.newest, oldest });
-  let frontier = coverage.oldestFirstThroughId ?? 0;
-  if (previous && !joined && previous.lower <= frontier + 1) frontier = Math.max(frontier, previous.newest);
+  const descending = { newest: head?.newest, oldest };
+  let coverage = archiveCoverage(db, descending);
+  if (previous && !joined && previous.lower <= (coverage.oldestFirstThroughId ?? 0) + 1) {
+    coverage = archiveCoverage(db, descending, previous.newest);
+  }
+  const frontier = coverage.oldestFirstThroughId ?? 0;
 
   const refreshPending = [scan, discovery].some(({ refresh }) => {
     if (!refresh) return false;
     const { floor, top } = refresh;
     if (!isId(floor) || !isId(top)) return true;
-    return top > frontier && !(head?.newest >= top && lower <= floor + 1);
+    return top > frontier && !(head?.newest >= top && lower <= Math.max(frontier, floor) + 1);
   });
   return {
     ...coverage,
-    ...(frontier ? { oldestFirstThroughId: frontier } : {}),
     historyComplete: head ? lower <= frontier + 1 : coverage.historyComplete,
     refreshPending,
   };
@@ -1560,7 +1563,7 @@ export async function runArchiveImport(db, {
       return;
     }
     const access = createPersonalAccess(session, createArchiveFetch({
-      request: probe?.request ?? request, intervalMs: probe?.intervalMs, getResumeAt,
+      request: probe?.request ?? request, intervalMs: probe?.intervalMs ?? archiveIntervalMs, getResumeAt,
       onRateLimit(header) {
         pauseImageWorker(db, header, Date.now());
         probeStop?.abort(new ArchivePausedError(getResumeAt()));

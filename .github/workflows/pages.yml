@@ -32,7 +32,7 @@ jobs:
     name: Pr0-Archiv importieren
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.probe_rate && 105 || 70 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 120 || 70 }}
     permissions:
       contents: write
     outputs:

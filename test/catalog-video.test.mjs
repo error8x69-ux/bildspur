@@ -551,6 +551,12 @@ test('video coverage joins common and legacy checkpoints only across verified po
     assert.equal(disjoint.historyComplete, false);
     assert.equal(disjoint.backfillPending, true);
 
+    save.run('archive_sections', JSON.stringify({ sections: [{ name: 'scan_section_1', after: 898, through: 899 }] }));
+    save.run('scan_section_1', JSON.stringify({ newest: 899, sectionDone: true }));
+    const bridged = exportSharedVideoCatalog(db, dir).coverage;
+    assert.equal(bridged.oldestFirstThroughId, 899);
+    assert.equal(bridged.historyComplete, true);
+
     save.run('video_feed', JSON.stringify({ newest: 899, oldest: 100, historyDone: true }));
     const joined = exportSharedVideoCatalog(db, dir).coverage;
     assert.deepEqual([joined.newestId, joined.oldestId], [1000, 100]);
