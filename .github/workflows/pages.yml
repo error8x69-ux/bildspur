@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: '17 */6 * * *'
+    - cron: '17,47 * * * *'
   workflow_dispatch:
     inputs:
       history_pages:
@@ -58,78 +58,19 @@ jobs:
             echo 'mode=sfw' >> "$GITHUB_OUTPUT"
           fi
       - name: FFmpeg für den Videoimport bereitstellen
-        if: steps.catalog.outputs.mode == 'shared'
+        if: steps.catalog.outputs.mode == 'shared' && github.event_name != 'push'
         run: |
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
             sudo apt-get -q update
             sudo apt-get -yq install --no-install-recommends ffmpeg
           fi
-      - name: pr0gramm-Posts indizieren
+      - name: pr0gramm-Bilder und -Videos indizieren
         env:
           HISTORY_PAGES: ${{ inputs.history_pages }}
+          VIDEO_SECONDS: ${{ inputs.video_seconds }}
           CATALOG_MODE: ${{ steps.catalog.outputs.mode }}
           BILDSPUR_PR0_SESSION: ${{ secrets.BILDSPUR_PR0_SESSION }}
-        run: |
-          set -euo pipefail
-          set +x
-          bildspur_session=${BILDSPUR_PR0_SESSION:-}
-          export -n bildspur_session
-          unset BILDSPUR_PR0_SESSION
-          db=data/bildspur.sqlite
-          if [[ "$CATALOG_MODE" == shared ]]; then
-            db=data/bildspur-shared.sqlite
-            if [[ -z "$bildspur_session" ]]; then
-              echo '::warning::Die Import-Sitzung fehlt. Bildspur verwendet den zuletzt gesicherten gemeinsamen Index.'
-              exit 0
-            fi
-          fi
-          scan() {
-            if [[ "$CATALOG_MODE" == shared ]]; then
-              printf '%s\n' "$bildspur_session" | node tools/catalog.mjs scan --shared --cookie-stdin "$@"
-            else
-              node tools/catalog.mjs scan "$@"
-            fi
-          }
-          if [[ -n "$HISTORY_PAGES" && ! "$HISTORY_PAGES" =~ ^(0|[1-9][0-9]?|100)$ ]]; then
-            echo 'history_pages muss eine ganze Zahl zwischen 0 und 100 sein.' >&2
-            exit 1
-          fi
-          if [[ -f "$db" ]]; then
-            pages=${HISTORY_PAGES:-48}
-            if [[ "$GITHUB_EVENT_NAME" == push ]]; then exit 0; fi
-            if ! scan --refresh --pages 24 --seconds 450; then
-              echo '::warning::Aktualisierung unterbrochen. Der vorhandene Index bleibt verfügbar.'
-              exit 0
-            fi
-          else
-            pages=${HISTORY_PAGES:-24}
-            if [[ "$pages" == 0 ]]; then pages=24; fi
-          fi
-          seconds=1000
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then pages=2; seconds=120; fi
-          if [[ "$pages" != 0 ]] && ! scan --pages "$pages" --seconds "$seconds"; then
-            echo '::warning::Historischer Import unterbrochen. Gespeicherte Seiten bleiben im Index.'
-          fi
-      - name: Vollständige Videos aus der Warteschlange indizieren
-        if: steps.catalog.outputs.mode == 'shared' && github.event_name != 'push'
-        env:
-          BILDSPUR_PR0_SESSION: ${{ secrets.BILDSPUR_PR0_SESSION }}
-          VIDEO_SECONDS: ${{ inputs.video_seconds }}
-        run: |
-          set -euo pipefail
-          set +x
-          bildspur_session=${BILDSPUR_PR0_SESSION:-}
-          export -n bildspur_session
-          unset BILDSPUR_PR0_SESSION
-          if [[ -z "$bildspur_session" || ! -f data/bildspur-shared.sqlite ]]; then exit 0; fi
-          seconds=${VIDEO_SECONDS:-2200}
-          if [[ ! "$seconds" =~ ^[1-9][0-9]{0,3}$ ]] || (( seconds > 2200 )); then
-            echo 'video_seconds muss eine ganze Zahl zwischen 1 und 2200 sein.' >&2
-            exit 1
-          fi
-          if ! printf '%s\n' "$bildspur_session" | node tools/catalog.mjs videos --shared --cookie-stdin --pages 48 --seconds "$seconds"; then
-            echo '::warning::Videoimport unterbrochen. Die gespeicherte Warteschlange wird beim nächsten Lauf fortgesetzt.'
-          fi
+        run: bash .github/scripts/import-catalog.sh
       - name: Suchindex exportieren
         id: export
         env:

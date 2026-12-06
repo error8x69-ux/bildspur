@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { iterateVideoPack, sampleMs, videoFormat } from '../site/video-format.mjs';
-import { createPersonalAccess, discoverVideoPage, drainVideoJob, exportSharedCatalog, exportSharedVideoCatalog, openCatalog, scanPage, verifyCatalog } from '../tools/catalog.mjs';
+import { createPersonalAccess, discoverVideoPage, drainVideoJob, drainVideoQueue, exportSharedCatalog, exportSharedVideoCatalog, openCatalog, scanPage, verifyCatalog } from '../tools/catalog.mjs';
 import { RetryableVideoError } from '../tools/video-import.mjs';
 
 const decodeImage = async () => ({ data: new Uint8Array(64), info: { width: 4, height: 4 } });
@@ -109,6 +109,85 @@ test('video rate limiting preserves image progress and resumes the shared queue 
     assert.deepEqual(await drainVideoJob(db, options), { id: 200, indexed: true });
     assert.deepEqual(await drainVideoJob(db, options), { id: 199, indexed: true });
     assert.deepEqual(await drainVideoJob(db, options), { idle: true });
+  } finally { db.close(); }
+});
+
+test('parallel video draining decodes two distinct jobs at a time and commits each once', { timeout: 2000 }, async () => {
+  const db = openCatalog(':memory:', { shared: true });
+  const items = [post(215, 1, 'mp4'), post(214, 2, 'webm'), post(213, 4, 'mp4'), post(212, 8, 'webm')];
+  const lookedUp = [];
+  const active = new Set();
+  const resultIds = [];
+  let peak = 0;
+  const overlap = Promise.withResolvers();
+  const access = {
+    async feed(url) {
+      const id = Number(url.searchParams.get('id'));
+      if (id) lookedUp.push(id);
+      return Response.json({ items: id ? items.filter(item => item.id === id) : items, atEnd: true });
+    },
+    async image(url) { return new Response(url.pathname.match(/source-(\d+)\./)[1]); },
+  };
+  try {
+    await discoverVideoPage(db, { access, delay: 0 });
+    await drainVideoQueue(db, { access, delay: 0, async videoDecode(reply) {
+      const id = Number(await reply.text());
+      assert.equal(active.has(id), false);
+      active.add(id);
+      peak = Math.max(peak, active.size);
+      if (active.size === 2) overlap.resolve();
+      await overlap.promise;
+      active.delete(id);
+      return sample;
+    }, onResult(result) {
+      if (result.indexed) resultIds.push(result.id);
+    } });
+    assert.equal(peak, 2);
+    assert.deepEqual(lookedUp, [215, 214, 213, 212]);
+    assert.deepEqual(resultIds.toSorted((a, b) => b - a), lookedUp);
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM videos').get().count, 4);
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM video_jobs').get().count, 0);
+  } finally { db.close(); }
+});
+
+test('parallel Retry-After stops undispatched work and preserves the other claimed job', { timeout: 2000 }, async () => {
+  const db = openCatalog(':memory:', { shared: true });
+  const items = [post(215, 1, 'mp4'), post(214, 2, 'webm'), post(213, 4, 'mp4')];
+  const lookedUp = [];
+  const secondLookup = Promise.withResolvers();
+  const limiterSaved = Promise.withResolvers();
+  const clock = Date.now();
+  const access = {
+    async feed(url) {
+      const id = Number(url.searchParams.get('id'));
+      if (!id) return Response.json({ items, atEnd: true });
+      lookedUp.push(id);
+      if (id === 215) {
+        await secondLookup.promise;
+        return new Response(null, { status: 429, headers: { 'Retry-After': '37' } });
+      }
+      secondLookup.resolve();
+      await limiterSaved.promise;
+      return Response.json({ items: items.filter(item => item.id === id), atEnd: true });
+    },
+    async image() { assert.fail('No new media request should reach a paused source'); },
+  };
+  try {
+    await discoverVideoPage(db, { access, delay: 0 });
+    const options = { access, delay: 0, now: () => clock, async videoDecode() { assert.fail('No video should be decoded'); } };
+    await drainVideoQueue(db, { ...options, onResult(result) {
+      if (result.reason === 'rate-limit') limiterSaved.resolve();
+    } });
+    assert.deepEqual(lookedUp, [215, 214]);
+    const rows = db.prepare('SELECT id, attempts, failure FROM video_jobs ORDER BY id DESC').all();
+    assert.deepEqual(rows.map(row => [row.id, row.attempts, row.failure]), [[215, 1, 'rate-limit'], [214, 0, null], [213, 0, null]]);
+    assert.deepEqual(await drainVideoJob(db, options), { paused: true, resumeAt: clock + 37_000 });
+
+    const resumeAt = clock + 60_000;
+    db.prepare('INSERT INTO state (name,value) VALUES (?,?)').run('image_worker', JSON.stringify({ resumeAt }));
+    assert.deepEqual(await discoverVideoPage(db, { ...options, refresh: true }), { paused: true, resumeAt });
+    assert.deepEqual(await drainVideoJob(db, options), { paused: true, resumeAt });
+    assert.deepEqual(lookedUp, [215, 214]);
   } finally { db.close(); }
 });
 

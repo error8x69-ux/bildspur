@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { encodeRows, fingerprint, rankRows, rowBytes } from '../site/fingerprint.mjs';
-import { exportCatalog, openCatalog, scanPage } from '../tools/catalog.mjs';
+import { catalogImportResumeAt, exportCatalog, openCatalog, scanPage } from '../tools/catalog.mjs';
 
 function picture(width = 64, height = 48, mirror = false, variation = 0) {
   const bytes = new Uint8Array(width * height * 4);
@@ -49,12 +49,18 @@ const bytes = () => new Response(Uint8Array.of(0));
 test('an interrupted source page does not advance the database cursor', async () => {
   const db = openCatalog(':memory:');
   try {
+    let time = Date.UTC(2026, 11, 6);
+    const now = () => time;
     const request = async url => url.search ? json([post(8), post(6)]) : new Response('', { status: 429 });
-    await assert.rejects(scanPage(db, { request, decode, delay: 0 }), /429/);
-    assert.equal(db.prepare('SELECT COUNT(*) n FROM state').get().n, 0);
+    await assert.rejects(scanPage(db, { request, decode, delay: 0, now }), /429/);
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM state WHERE name = 'scan'").get().n, 0);
     assert.equal(db.prepare('SELECT COUNT(*) n FROM features').get().n, 0);
+    assert.equal(catalogImportResumeAt(db), time + 300_000);
+    const blocked = () => assert.fail('requested source during 429 cooldown');
+    await assert.rejects(scanPage(db, { request: blocked, decode, delay: 0, now }), /pausiert/);
+    time += 300_000;
     const retry = async url => url.search ? json([post(8), post(6), post(4, 2)]) : bytes();
-    assert.equal((await scanPage(db, { request: retry, decode, delay: 0 })).added, 2);
+    assert.equal((await scanPage(db, { request: retry, decode, delay: 0, now })).added, 2);
     assert.equal(db.prepare('SELECT COUNT(*) n FROM features').get().n, 2);
   } finally { db.close(); }
 });

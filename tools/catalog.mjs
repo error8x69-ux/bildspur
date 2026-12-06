@@ -196,6 +196,7 @@ export function createPersonalAccess(input, request = fetch) {
   if (!cookieValue.test(session)) throw new Error('Das pr0gramm-Sitzungscookie hat kein gültiges Format.');
   let token;
   let expiresAt = 0;
+  let tokenRefresh;
   let verified = false;
 
   async function api(url, deadline) {
@@ -233,13 +234,15 @@ export function createPersonalAccess(input, request = fetch) {
       }
       if (!(flags & ageRestrictedFlags)) return getAuthorizedMedia(url, request, deadline, accept);
       if (expiresAt - Date.now() <= 60_000) {
-        const fresh = await json('/api/user/avToken', deadline);
-        const expiry = Number(fresh?.validUntil) * 1000;
-        if (typeof fresh?.token !== 'string' || !cookieValue.test(fresh.token) || !Number.isFinite(expiry) || expiry <= Date.now()) {
-          throw new Error('pr0gramm hat keinen gültigen Altersnachweis für Medien ausgestellt.');
-        }
-        token = fresh.token;
-        expiresAt = expiry;
+        tokenRefresh ??= json('/api/user/avToken', deadline).then(fresh => {
+          const expiry = Number(fresh?.validUntil) * 1000;
+          if (typeof fresh?.token !== 'string' || !cookieValue.test(fresh.token) || !Number.isFinite(expiry) || expiry <= Date.now()) {
+            throw new Error('pr0gramm hat keinen gültigen Altersnachweis für Medien ausgestellt.');
+          }
+          token = fresh.token;
+          expiresAt = expiry;
+        }).finally(() => { tokenRefresh = undefined; });
+        await tokenRefresh;
       }
       return getAuthorizedMedia(url, request, deadline, accept, `av=${token}`);
     },
@@ -279,7 +282,105 @@ function isVideo(item) {
   return videoPath.test(item.image) || (Array.isArray(item.variants) && item.variants.some(variant => videoPath.test(variant?.path)));
 }
 
-export async function scanPage(db, { refresh = false, request = fetch, decode, delay = 250, deadline, access } = {}) {
+export function catalogImportResumeAt(db) {
+  return Math.max(checkpoint(db, 'image_worker').resumeAt ?? 0, checkpoint(db, 'video_worker').resumeAt ?? 0);
+}
+
+function pauseImageWorker(db, retryAfter, now) {
+  const resumeAt = Math.max(catalogImportResumeAt(db), retryAt({ retryAfter }, now, 5 * minute));
+  saveCheckpoint(db, 'image_worker', { resumeAt });
+}
+
+function checkImagePause(db, now) {
+  const resumeAt = catalogImportResumeAt(db);
+  if (resumeAt > now) throw new Error(`Bildimport pausiert bis ${new Date(resumeAt).toISOString()}.`);
+}
+
+async function readImageRow(item, { decode, shared, access, request, signal, failPage }) {
+  const url = new URL(item.image, media);
+  const reply = access ? await access.image(url, item.flags, signal, 'image/*') : await get(url, request, signal, 'image/*');
+  if (reply.status === 429) failPage(new SourceFailure('rate-limit', 429, reply.headers.get('retry-after')));
+  if (!reply.ok) {
+    await reply.body?.cancel().catch(() => {});
+    if (reply.status === 404 || reply.status === 410) return null;
+    throw new Error(`Bildquelle für Post ${item.id} meldet HTTP ${reply.status}. Die Seite wird beim nächsten Lauf erneut verarbeitet.`);
+  }
+  if (Number(reply.headers.get('content-length')) > maxImageBytes) {
+    await reply.body?.cancel().catch(() => {});
+    return null;
+  }
+  if (!reply.body) return null;
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of reply.body) {
+    size += chunk.length;
+    if (size > maxImageBytes) return null;
+    chunks.push(chunk);
+  }
+  try {
+    const { data, info } = await decode(Buffer.concat(chunks));
+    const hash = fingerprint(data, info.width, info.height);
+    if (!hash) return null;
+    const cropBlob = shared ? encodeCropBlob(fingerprintsForIndexCrops(data, info.width, info.height)) : null;
+    const rawDate = Number.isInteger(item.created) && item.created >= 0 && item.created <= 0xffffffff ? item.created : 0;
+    const date = shared && (item.flags & ageRestrictedFlags) !== 0 ? 0 : rawDate;
+    return { id: item.id, date, hash, flags: item.flags, cropBlob };
+  } catch {
+    // A missing or undecodable image does not block the rest of this API page.
+    return null;
+  }
+}
+
+async function readImageRows(db, images, { delay, deadline, now, ...options }) {
+  const controller = new AbortController();
+  const signal = deadline ? AbortSignal.any([deadline, controller.signal]) : controller.signal;
+  const rows = new Array(images.length);
+  let next = 0;
+  let failure;
+  let nextStart = 0;
+  let ready = Promise.resolve();
+  function failPage(error) {
+    if (error instanceof SourceFailure && error.reason === 'rate-limit') pauseImageWorker(db, error.retryAfter, now());
+    if (failure === undefined) {
+      failure = error;
+      controller.abort(error);
+    }
+  }
+  const settings = { ...options, signal, failPage };
+
+  async function lane() {
+    try {
+      while (next < images.length && !signal.aborted) {
+        const index = next++;
+        const slot = ready.then(async () => {
+          let remaining = nextStart - performance.now();
+          while (remaining > 0) {
+            await wait(Math.ceil(remaining), undefined, { signal });
+            remaining = nextStart - performance.now();
+          }
+          signal.throwIfAborted();
+          checkImagePause(db, now());
+          const loading = readImageRow(images[index], settings);
+          nextStart = performance.now() + delay;
+          // The gate advances as soon as the request starts, while the lane waits for its image.
+          return { loading };
+        });
+        ready = slot.catch(() => {});
+        const { loading } = await slot;
+        rows[index] = await loading;
+      }
+    } catch (error) {
+      if (error !== failure) failPage(error);
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(3, images.length) }, lane));
+  if (failure !== undefined) throw failure;
+  deadline?.throwIfAborted();
+  return rows.filter(Boolean);
+}
+
+export async function scanPage(db, { refresh = false, request = fetch, decode, delay = 250, deadline, access, now = Date.now } = {}) {
   const schema = db.prepare('PRAGMA user_version').get().user_version;
   const shared = schema === sharedSchema;
   const categorized = schema === personalSchema || shared;
@@ -287,13 +388,19 @@ export async function scanPage(db, { refresh = false, request = fetch, decode, d
   const state = checkpoint(db, 'scan');
   if (refresh && !state.newest) throw new Error('Führe zuerst einen normalen scan aus.');
   if (!refresh && state.historyDone) return { done: true, added: 0, skipped: 0 };
+  checkImagePause(db, now());
+  deadline?.throwIfAborted();
   const pending = refresh ? state.refresh ?? { floor: state.newest } : {};
   const cursor = refresh ? pending.cursor : state.oldest;
   const url = new URL(source);
   url.searchParams.set('flags', categorized ? allFlags : publicFlags);
   if (cursor) url.searchParams.set('older', cursor);
   const response = categorized ? await access.feed(url, deadline) : await get(url, request, deadline, 'application/json');
-  if (!response.ok) throw new Error(`pr0gramm-API meldet HTTP ${response.status}. Der letzte gespeicherte Stand bleibt erhalten.`);
+  if (!response.ok) {
+    if (response.status === 429) pauseImageWorker(db, response.headers.get('retry-after'), now());
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`pr0gramm-API meldet HTTP ${response.status}. Der letzte gespeicherte Stand bleibt erhalten.`);
+  }
   const feed = await response.json();
   if (!Array.isArray(feed.items) || feed.error || feed.limitedSearch) throw new Error('Die pr0gramm-API liefert keine vollständige Seite.');
   const listed = feed.items.filter(item => isId(item?.id));
@@ -304,9 +411,8 @@ export async function scanPage(db, { refresh = false, request = fetch, decode, d
   const oldest = items.length ? Math.min(...items.map(item => item.id)) : cursor;
   const top = items.length ? Math.max(...items.map(item => item.id)) : 0;
   const hasRow = db.prepare('SELECT 1 FROM features WHERE id = ?');
-  const rows = [];
+  const images = [];
   const videos = [];
-  let skipped = 0;
   for (const item of items) {
     const flagsAllowed = categorized ? isPr0Flags(item.flags) : item.flags === publicFlags;
     if (!flagsAllowed || (refresh && item.id <= pending.floor)) continue;
@@ -314,48 +420,10 @@ export async function scanPage(db, { refresh = false, request = fetch, decode, d
       videos.push(item);
       continue;
     }
-    if (!imagePath.test(item.image) || hasRow.get(item.id)) continue;
-    const reply = await fetchPostMedia(item, false, access, request, deadline, delay);
-    if (reply.status === 404 || reply.status === 410) {
-      await reply.body?.cancel();
-      skipped++;
-      continue;
-    }
-    if (!reply.ok) {
-      throw new Error(`Bildquelle für Post ${item.id} meldet HTTP ${reply.status}. Die Seite wird beim nächsten Lauf erneut verarbeitet.`);
-    }
-    if (Number(reply.headers.get('content-length')) > maxImageBytes) {
-      await reply.body?.cancel();
-      skipped++;
-      continue;
-    }
-    if (!reply.body) {
-      skipped++;
-      continue;
-    }
-    const chunks = [];
-    let size = 0;
-    for await (const chunk of reply.body) {
-      size += chunk.length;
-      if (size > maxImageBytes) break;
-      chunks.push(chunk);
-    }
-    let hash;
-    let cropBlob = null;
-    try {
-      if (size <= maxImageBytes) {
-        const { data, info } = await decode(Buffer.concat(chunks));
-        hash = fingerprint(data, info.width, info.height);
-        if (shared) cropBlob = encodeCropBlob(fingerprintsForIndexCrops(data, info.width, info.height));
-      }
-    } catch {
-      // A missing or undecodable image does not block the rest of this API page.
-    }
-    if (!hash) { skipped++; continue; }
-    const rawDate = Number.isInteger(item.created) && item.created >= 0 && item.created <= 0xffffffff ? item.created : 0;
-    const date = shared && (item.flags & ageRestrictedFlags) !== 0 ? 0 : rawDate;
-    rows.push({ id: item.id, date, hash, flags: item.flags, cropBlob });
+    if (imagePath.test(item.image) && !hasRow.get(item.id)) images.push(item);
   }
+  const rows = await readImageRows(db, images, { delay, deadline, now, decode, shared, access, request });
+  const skipped = images.length - rows.length;
   deadline?.throwIfAborted();
   const done = Boolean(atEnd || (refresh && oldest && oldest <= pending.floor));
   const updated = { ...state, checkedAt: new Date().toISOString(), skippedImages: (state.skippedImages ?? 0) + skipped };
@@ -401,10 +469,42 @@ function videoSession(db, access) {
   }
 }
 
+const videoActivity = new WeakMap();
+
+class VideoImportPaused extends Error {
+  constructor(resumeAt) {
+    super('Der Quellserver hat den Import pausiert.');
+    this.resumeAt = resumeAt;
+  }
+}
+
+function pacedVideoAccess(db, activity, access, delay, now) {
+  async function send(request, deadline) {
+    while (true) {
+      deadline?.throwIfAborted();
+      const resumeAt = catalogImportResumeAt(db);
+      if (resumeAt > now()) throw new VideoImportPaused(resumeAt);
+      const remaining = Math.ceil(activity.requestAfter - performance.now());
+      if (remaining <= 0) break;
+      await wait(remaining, undefined, { signal: deadline });
+    }
+    activity.requestAfter = performance.now() + delay;
+    return request();
+  }
+  return {
+    feed(url, deadline) {
+      return send(() => access.feed(url, deadline), deadline);
+    },
+    image(url, flags, deadline, accept) {
+      return send(() => access.image(url, flags, deadline, accept), deadline);
+    },
+  };
+}
+
 function pauseVideoWorker(db, failure, now) {
   if (failure.reason !== 'rate-limit' && failure.reason !== 'authentication') return null;
   const state = checkpoint(db, 'video_worker');
-  const resumeAt = Math.max(state.resumeAt ?? 0, retryAt(failure, now, failure.reason === 'rate-limit' ? 5 * minute : 15 * minute));
+  const resumeAt = Math.max(catalogImportResumeAt(db), retryAt(failure, now, failure.reason === 'rate-limit' ? 5 * minute : 15 * minute));
   saveCheckpoint(db, 'video_worker', { ...state, resumeAt });
   return { paused: true, resumeAt };
 }
@@ -413,7 +513,7 @@ export async function discoverVideoPage(db, { access, refresh = false, deadline,
   videoSession(db, access);
   const state = checkpoint(db, 'video_feed');
   if ((!refresh && state.historyDone) || (refresh && !state.newest)) return { done: true, queued: 0 };
-  const { resumeAt } = checkpoint(db, 'video_worker');
+  const resumeAt = catalogImportResumeAt(db);
   if (resumeAt > now()) return { paused: true, resumeAt };
 
   const head = refresh ? state.refresh ?? { floor: state.newest } : undefined;
@@ -422,6 +522,8 @@ export async function discoverVideoPage(db, { access, refresh = false, deadline,
   url.searchParams.set('flags', allFlags);
   if (cursor) url.searchParams.set('older', cursor);
   await wait(delay, undefined, { signal: deadline });
+  const pausedUntil = catalogImportResumeAt(db);
+  if (pausedUntil > now()) return { paused: true, resumeAt: pausedUntil };
   let feed;
   try {
     const response = await access.feed(url, deadline);
@@ -510,6 +612,7 @@ async function importVideo(job, { access, videoDecode, deadline, delay }) {
       return { flags: item.flags, durationMs, hashes };
     } catch (error) {
       deadline?.throwIfAborted();
+      if (error instanceof VideoImportPaused) throw error;
       const next = error instanceof SourceFailure ? error : new SourceFailure('http');
       if (next.reason === 'rate-limit' || next.reason === 'authentication') throw next;
       if (!failure || transientVideoFailures.has(next.reason) ||
@@ -522,18 +625,35 @@ async function importVideo(job, { access, videoDecode, deadline, delay }) {
 export async function drainVideoJob(db, { access, videoDecode = sampleVideo, deadline, delay = 250, now = Date.now } = {}) {
   videoSession(db, access);
   deadline?.throwIfAborted();
-  const worker = checkpoint(db, 'video_worker');
-  if (worker.resumeAt > now()) return { paused: true, resumeAt: worker.resumeAt };
+  const resumeAt = catalogImportResumeAt(db);
+  if (resumeAt > now()) return { paused: true, resumeAt };
+  let activity = videoActivity.get(db);
+  if (!activity) {
+    activity = { ids: new Set(), requestAfter: 0 };
+    videoActivity.set(db, activity);
+  }
   const job = db.prepare(`SELECT id, attempts, failure FROM video_jobs WHERE unavailable = 0 AND next_attempt_ms <= ?
-    ORDER BY next_attempt_ms DESC, id DESC LIMIT 1`).get(now());
+    ORDER BY next_attempt_ms DESC, id DESC LIMIT ?`).all(now(), activity.ids.size + 1)
+    .find(candidate => !activity.ids.has(candidate.id));
   if (!job) return { idle: true };
+  activity.ids.add(job.id);
+  try {
+    const pacedAccess = pacedVideoAccess(db, activity, access, delay, now);
+    return await finishVideoJob(db, job, { access: pacedAccess, videoDecode, deadline, delay }, now);
+  } finally {
+    activity.ids.delete(job.id);
+  }
+}
 
+async function finishVideoJob(db, job, options, now) {
+  const { deadline } = options;
   let video;
   let failure;
   try {
-    video = await importVideo(job, { access, videoDecode, deadline, delay });
+    video = await importVideo(job, options);
     deadline?.throwIfAborted();
   } catch (error) {
+    if (error instanceof VideoImportPaused) return { paused: true, resumeAt: error.resumeAt };
     failure = error instanceof SourceFailure ? error : new SourceFailure(deadline?.aborted || error?.retryable ? 'processing' : 'http');
   }
   const finishedAt = now();
@@ -567,6 +687,27 @@ export async function drainVideoJob(db, { access, videoDecode = sampleVideo, dea
     db.exec('ROLLBACK');
     throw error;
   }
+}
+
+export async function drainVideoQueue(db, { onResult = () => {}, ...options } = {}) {
+  let stopped = false;
+  async function work() {
+    try {
+      while (!stopped && !options.deadline?.aborted) {
+        const result = await drainVideoJob(db, options);
+        onResult(result);
+        if (result.paused) stopped = true;
+        if (result.idle) return;
+      }
+    } catch (error) {
+      if (options.deadline?.aborted && error === options.deadline.reason) return;
+      stopped = true;
+      throw error;
+    }
+  }
+  const workers = await Promise.allSettled([work(), work()]);
+  const failed = workers.find(result => result.status === 'rejected');
+  if (failed) throw failed.reason;
 }
 
 function manifestFor(db, packs) {
@@ -801,9 +942,9 @@ async function readSession(cookieStdin) {
 
 async function runVideoWorker(db, { access, deadline, pages, seconds }) {
   const logPause = resumeAt => console.log(`Videoimport pausiert bis ${new Date(resumeAt).toISOString()}.`);
-  const worker = checkpoint(db, 'video_worker');
-  if (worker.resumeAt > Date.now()) {
-    logPause(worker.resumeAt);
+  const resumeAt = catalogImportResumeAt(db);
+  if (resumeAt > Date.now()) {
+    logPause(resumeAt);
     return;
   }
   try {
@@ -838,15 +979,15 @@ async function runVideoWorker(db, { access, deadline, pages, seconds }) {
   let indexed = 0;
   let unavailable = 0;
   let retry = 0;
-  while (!deadline?.aborted) {
-    const result = await drainVideoJob(db, { access, deadline });
+  let pausedUntil = 0;
+  await drainVideoQueue(db, { access, deadline, onResult(result) {
     if (result.indexed) indexed++;
     if (result.unavailable) unavailable++;
     if (result.retry) retry++;
-    if (result.paused) logPause(result.resumeAt);
+    if (result.paused) pausedUntil = Math.max(pausedUntil, result.resumeAt);
     if (result.id && result.reason) console.log(`Video #${result.id} ${result.retry ? 'zurückgestellt' : 'nicht indexierbar'} (${result.reason}).`);
-    if (result.idle || result.paused) break;
-  }
+  } });
+  if (pausedUntil) logPause(pausedUntil);
   console.log(`${discovered} weitere Videos im Archiv gefunden, ${indexed} indexiert, ${retry} zurückgestellt, ${unavailable} nicht indexierbar.`);
 }
 
@@ -922,6 +1063,13 @@ async function main() {
       }
       return;
     }
+    if (action === 'scan') {
+      const resumeAt = catalogImportResumeAt(db);
+      if (resumeAt > Date.now()) {
+        console.log(`Bildimport pausiert bis ${new Date(resumeAt).toISOString()}.`);
+        return;
+      }
+    }
     const access = personal || shared ? createPersonalAccess(await readSession(cookieStdin)) : undefined;
     const deadline = seconds ? AbortSignal.timeout(seconds * 1000) : undefined;
     if (action === 'videos') {
@@ -931,7 +1079,11 @@ async function main() {
     const { default: sharp } = await import('sharp');
     const decode = bytes => sharp(bytes, { limitInputPixels: maxPixels }).autoOrient()
       .toColorspace('srgb').ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-    await access?.verify(deadline);
+    try { await access?.verify(deadline); }
+    catch (error) {
+      if (error instanceof SourceFailure && error.reason === 'rate-limit') pauseImageWorker(db, error.retryAfter, Date.now());
+      throw error;
+    }
     for (let page = 1; page <= pages; page++) {
       let result;
       try {
