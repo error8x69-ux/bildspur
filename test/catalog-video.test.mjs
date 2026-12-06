@@ -283,7 +283,7 @@ test('a fresh shared catalog can verify and export with video coverage before an
 });
 
 test('canonical video delivery follows only allowlisted redirects preserving the video path', async () => {
-  const file = post(210, 8, 'mp4', 100);
+  const file = post(210, 2, 'mp4', 100);
   const called = [];
   let forbidden = false;
   const access = createPersonalAccess('test-session', async (url, options) => {
