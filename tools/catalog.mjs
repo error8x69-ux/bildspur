@@ -28,6 +28,7 @@ const personalSchema = 2;
 const sharedSchema = 3;
 const packSize = 125000;
 const sharedPackSize = 50000;
+const sharedPackWindow = 5 * sharedPackSize;
 const archiveSectionCount = 64;
 const archiveIntervalMs = 500;
 const archiveVideoWorkers = 12;
@@ -1364,11 +1365,23 @@ function exportCategorizedPacks(db, writePack, shared = false) {
   db.exec('BEGIN');
   try {
     const groups = db.prepare(`SELECT id / ${shardSize} AS shard, flags, COUNT(*) AS count,
-      MIN(id) AS minId, MAX(id) AS maxId FROM features GROUP BY shard, flags ORDER BY maxId DESC`).all();
+      MIN(id) AS minId, MAX(id) AS maxId FROM features GROUP BY shard, flags ORDER BY flags, shard DESC`).all();
     if (!groups.length && !shared) throw new Error('Der Index ist leer. Führe erst einen Import aller Kategorien aus.');
+    const planned = [];
+    for (const { shard, count, flags, minId, maxId } of groups) {
+      const previous = planned.at(-1);
+      const window = Math.floor(shard / (sharedPackWindow / sharedPackSize));
+      if (shared && previous?.flags === flags && previous.window === window && previous.count + count <= sharedPackSize) {
+        previous.minId = minId;
+        previous.count += count;
+      } else {
+        planned.push({ window, count, flags, minId, maxId });
+      }
+    }
+    planned.sort((first, second) => second.maxId - first.maxId);
     const entries = db.prepare('SELECT * FROM features WHERE flags = ? AND id BETWEEN ? AND ? ORDER BY id DESC');
     const packs = [];
-    for (const { count, flags, minId, maxId } of groups) {
+    for (const { count, flags, minId, maxId } of planned) {
       const omitDate = shared && (flags & ageRestrictedFlags) !== 0;
       const rows = entries.all(flags, minId, maxId).map(row => {
         const entry = indexRow(row, omitDate ? 0 : row.created);
@@ -1460,7 +1473,7 @@ export function exportSharedVideoCatalog(db, out) {
   db.exec('BEGIN');
   try {
     for (const row of db.prepare('SELECT id,duration_ms,flags,hashes FROM videos ORDER BY flags,id DESC').iterate()) {
-      const shard = Math.floor(row.id / sharedPackSize);
+      const shard = Math.floor(row.id / sharedPackWindow);
       const bytes = videoRecordBytes + row.hashes.byteLength;
       if (row.flags !== activeFlags || shard !== activeShard || packBytes + bytes > maxVideoPackBytes) finishPack();
       activeFlags = row.flags;

@@ -115,6 +115,27 @@ test('shared schema 3 keeps legacy rows and publishes computed crops only in ext
   }
 });
 
+test('shared export combines sparse neighboring ranges and caps dense image packs', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bildspur-shared-packs-'));
+  const db = openCatalog(':memory:', { shared: true });
+  try {
+    db.exec(`WITH RECURSIVE seq(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM seq WHERE id < 50001)
+      INSERT INTO features (id, created, a, b, c, d, flags) SELECT id, 1, 1, 2, 3, 4, 1 FROM seq;
+      INSERT INTO features (id, created, a, b, c, d, flags)
+      VALUES (100001, 1, 1, 2, 3, 4, 2), (150001, 1, 1, 2, 3, 4, 2), (250001, 1, 1, 2, 3, 4, 2);`);
+    const manifest = exportSharedCatalog(db, dir);
+    assert.equal(manifest.count, 50004);
+    assert.deepEqual(manifest.packs.map(({ flags, count, minId, maxId }) => [flags, count, minId, maxId]), [
+      [2, 1, 250001, 250001], [2, 2, 100001, 150001], [1, 2, 50000, 50001], [1, 49999, 1, 49999],
+    ]);
+    assert.deepEqual(manifest.packs.map(pack => readFileSync(join(dir, pack.file)).length),
+      manifest.packs.map(pack => pack.count * rowBytes));
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('shared and personal schemas cannot enter the public SFW export or exchange databases', () => {
   const dir = mkdtempSync(join(tmpdir(), 'bildspur-isolation-'));
   const sharedFile = join(dir, 'shared.sqlite');
