@@ -1,7 +1,8 @@
 import { isSharedCatalog, packByteLength, packsForPost, pr0PostId, prunePackCache } from './catalog.mjs';
 import { archiveCoverageStatus } from './coverage.mjs';
-import { categories, categoryBits } from './pr0-flags.mjs';
+import { categories, categoryBits, publicFlags } from './pr0-flags.mjs';
 import { createIndexSource } from './published-index.mjs';
+import { watchResultThumbnails } from './result-thumbnails.mjs';
 import { findVideoByPostId } from './video-format.mjs';
 import { downloadVideo, isVideoFile, isVideoUrl, videoQuery, videoSamplePlan } from './video-input.mjs';
 
@@ -27,6 +28,7 @@ let indexedVideoLink = false;
 let previewUrl;
 let worker;
 let videoPreparation;
+let stopResultPreviews;
 let run = 0;
 
 const hasVideoSource = () => indexedVideoLink || (selected ? isVideoFile(selected) : isVideoUrl(input.value.trim()));
@@ -190,8 +192,30 @@ async function copyResult(post, id) {
   status.hidden = false;
 }
 
-function showResults(matches, video = false) {
+function displayResultThumbnail(placeholder, source) {
+  if (!source) {
+    placeholder.textContent = 'Vorschau nicht verfügbar';
+    return;
+  }
+  const image = document.createElement('img');
+  image.alt = '';
+  image.decoding = 'async';
+  image.referrerPolicy = 'no-referrer';
+  image.hidden = true;
+  image.addEventListener('load', () => {
+    image.hidden = false;
+    placeholder.hidden = true;
+  });
+  image.addEventListener('error', () => { placeholder.textContent = 'Vorschau nicht verfügbar'; });
+  placeholder.parentElement.append(image);
+  image.src = source;
+}
+
+function showResults(matches, video = false, previews = false) {
+  stopResultPreviews?.();
+  stopResultPreviews = undefined;
   const fragment = document.createDocumentFragment();
+  const targets = new Map();
   for (const match of matches) {
     const card = document.createElement('article');
     const link = document.createElement('a');
@@ -220,6 +244,16 @@ function showResults(matches, video = false) {
     if (match.date) info.push(calendar.format(match.date * 1000));
     metadata.textContent = info.join(' · ');
     copy.append(label, metadata);
+    if (previews) {
+      const holder = document.createElement('span');
+      const placeholder = document.createElement('span');
+      holder.className = 'result-thumbnail';
+      const eligible = match.flags === undefined || match.flags === publicFlags;
+      placeholder.textContent = eligible ? 'Vorschau wird geladen …' : 'Vorschau auf pr0gramm';
+      holder.append(placeholder);
+      link.append(holder);
+      if (eligible) targets.set(placeholder, match.id);
+    }
     link.append(copy);
     button.className = 'copy-result';
     button.type = 'button';
@@ -230,6 +264,7 @@ function showResults(matches, video = false) {
     fragment.append(card);
   }
   $('result-items').replaceChildren(fragment);
+  if (targets.size) stopResultPreviews = watchResultThumbnails(targets, displayResultThumbnail);
 }
 
 async function search() {
@@ -308,7 +343,7 @@ async function search() {
         return;
       }
       const matches = data.results ?? [];
-      showResults(matches, video);
+      showResults(matches, video, data.type === 'done');
       if (data.type === 'error') {
         $('result-status').textContent = data.scanned ? `Suche unvollständig · ${amount.format(data.scanned)} geprüft` : 'Suche fehlgeschlagen';
         tell(data.message);

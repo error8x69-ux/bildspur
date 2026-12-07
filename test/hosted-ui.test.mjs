@@ -24,7 +24,10 @@ function element(tag) {
     setAttribute(name, value) { this[name] = value; },
     removeAttribute(name) { delete this[name]; },
     replaceChildren(...children) { this.children = children; },
-    append(...children) { this.children.push(...children); },
+    append(...children) {
+      for (const child of children) child.parentElement = this;
+      this.children.push(...children);
+    },
   };
 }
 
@@ -32,12 +35,18 @@ test('the only search form sends every published pack of the detected media type
   const html = await readFile(new URL('../site/index.html', import.meta.url), 'utf8');
   assert.doesNotMatch(html, /Suchbereich|Eigene Bilder vergleichen|type="checkbox"|<select\b/);
   const nodes = new Map(Array.from(html.matchAll(/\bid="([^"]+)"/g), ([, id]) => [id, element()]));
+  let thumbnailReady;
   setGlobal(t, 'document', {
     ...element(),
     getElementById(id) { return nodes.get(id); },
-    createElement: element,
+    createElement(tag) {
+      const node = element(tag);
+      if (tag === 'img') Object.defineProperty(node, 'src', { set(value) { thumbnailReady?.resolve({ node, value }); } });
+      return node;
+    },
     createDocumentFragment: element,
   });
+  const thumbnailRequests = [];
   setGlobal(t, 'location', { hash: '' });
   const clipboard = [];
   let clipboardDenied = false;
@@ -60,7 +69,14 @@ test('the only search form sends every published pack of the detected media type
     return { file: name, flags, count: 1, bytes: bytes.byteLength, minId: id, maxId: id };
   });
   t.mock.method(globalThis, 'fetch', async url => {
-    const path = new URL(url).pathname;
+    const parsed = new URL(url);
+    const path = parsed.pathname;
+    if (path === '/api/items/get') {
+      const id = Number(parsed.searchParams.get('id'));
+      assert.equal(parsed.searchParams.get('flags'), '1');
+      thumbnailRequests.push(id);
+      return Response.json({ items: [{ id, flags: 1, thumb: `2026/12/06/thumbnail-${id}.jpg` }] });
+    }
     if (path.endsWith('/index-data/manifest.json')) {
       return Response.json({ format, audience: 'shared', count: images.length, packs: images,
         coverage: { historyComplete: false, oldestId: 41 },
@@ -102,10 +118,17 @@ test('the only search form sends every published pack of the detected media type
   assert.match(nodes.get('index-note').textContent, /Historischer Index im Aufbau.*SFW-Archiv im Aufbau \(Alt nach neu bis #23 geprüft/);
   assert.doesNotMatch(nodes.get('index-note').textContent, /Uploads/);
   assert.equal(nodes.get('progress').max, flags.length);
-  image.events.emit('message', { data: { type: 'done', scanned: flags.length, results: [{ id: 33, distance: 0 }] } });
+  thumbnailReady = Promise.withResolvers();
+  image.events.emit('message', { data: { type: 'done', scanned: flags.length,
+    results: [{ id: 33, distance: 0, flags: 1 }, { id: 34, distance: 0, flags: 2 }] } });
   const [imageLink, imageCopy] = nodes.get('result-items').children[0].children[0].children;
   assert.equal(imageLink.tag, 'a');
   assert.equal(imageLink.href, 'https://pr0.app/new/33');
+  const firstPreview = await thumbnailReady.promise;
+  assert.equal(firstPreview.value, 'https://thumb.pr0.app/2026/12/06/thumbnail-33.jpg');
+  firstPreview.node.emit('load');
+  assert.equal(firstPreview.node.hidden, false);
+  assert.deepEqual(thumbnailRequests, [33]);
   assert.equal(imageCopy.tag, 'button');
   assert.equal(imageCopy.textContent, 'Text kopieren');
   assert.deepEqual(clipboard, []);
@@ -120,13 +143,16 @@ test('the only search form sends every published pack of the detected media type
   assert.deepEqual(video.data.query.hashes, hashes);
   assert.match(nodes.get('index-note').textContent, /Historischer Index im Aufbau.*Historisches SFW-Archiv geprüft/);
   assert.equal(nodes.get('progress').max, flags.length);
+  thumbnailReady = Promise.withResolvers();
   video.events.emit('message', { data: {
     type: 'done',
     scanned: flags.length,
-    results: [{ id: 105, startMs: 12500, matchedFrames: 4, queryFrames: 4 }],
+    results: [{ id: 105, startMs: 12500, matchedFrames: 4, queryFrames: 4, flags: 1 }],
   } });
   const [videoLink, videoCopy] = nodes.get('result-items').children[0].children[0].children;
   assert.equal(videoLink.href, 'https://pr0.app/new/105?t=12.5');
+  assert.equal((await thumbnailReady.promise).value, 'https://thumb.pr0.app/2026/12/06/thumbnail-105.jpg');
+  assert.deepEqual(thumbnailRequests, [33, 105]);
   await videoCopy.emit('click');
   assert.equal(clipboard.at(-1), 'rep0st du Hurensohn\nhttps://pr0.app/new/105');
   clipboardDenied = true;
