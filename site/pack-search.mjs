@@ -1,12 +1,14 @@
 const resultLimit = 36;
 const progressInterval = 60;
 
-function concurrentDownloads() {
+function concurrentDownloads(maximum) {
   const device = globalThis.navigator;
   const connection = device?.connection;
   const limitedNetwork = connection?.saveData || /^(?:slow-2g|2g|3g)$/.test(connection?.effectiveType ?? '');
   const limitedMemory = (device?.deviceMemory ?? Infinity) <= 2;
-  return limitedNetwork || limitedMemory ? 2 : 4;
+  if (limitedNetwork || limitedMemory) return 2;
+  const moderateDevice = (device?.deviceMemory ?? Infinity) <= 4 || (device?.hardwareConcurrency ?? Infinity) <= 4;
+  return Math.min(maximum, moderateDevice ? 4 : maximum);
 }
 
 function mergeMatches(best, incoming, position, compare) {
@@ -21,7 +23,7 @@ function mergeMatches(best, incoming, position, compare) {
   best.splice(0, best.length, ...ranked.slice(0, resultLimit));
 }
 
-export async function scanIndexPacks(packs, { searchPack, openLane, compare, priorityFile, onProgress }) {
+export async function scanIndexPacks(packs, { searchPack, openLane, compare, priorityFile, maxDownloads = 4, onProgress }) {
   const queue = packs.map((pack, position) => ({ pack, position }));
   const priority = priorityFile ? queue.findIndex(({ pack }) => pack.file === priorityFile) : -1;
   if (priority > 0) queue.unshift(...queue.splice(priority, 1));
@@ -60,7 +62,7 @@ export async function scanIndexPacks(packs, { searchPack, openLane, compare, pri
   }
 
   try {
-    const lanes = Math.min(queue.length, concurrentDownloads());
+    const lanes = Math.min(queue.length, concurrentDownloads(maxDownloads));
     await Promise.all(Array.from({ length: lanes }, lane));
   } finally {
     clearTimeout(progressTimer);

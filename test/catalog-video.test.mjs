@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { iterateVideoPack, sampleMs, videoFormat } from '../site/video-format.mjs';
+import { selectVideoPacks } from '../site/video-match.mjs';
 import { ArchivePausedError } from '../tools/archive-pacer.mjs';
 import { createPersonalAccess, createPublicAccess, discoverVideoPage, drainVideoJob, drainVideoQueue, exportSharedCatalog, exportSharedVideoCatalog, openCatalog, runVideoWorker, scanPage, verifyCatalog } from '../tools/catalog.mjs';
 import { RetryableVideoError } from '../tools/video-import.mjs';
@@ -19,6 +20,31 @@ function post(id, flags, extension, ageInMonths = 0) {
 }
 const frames = Uint32Array.of(3, 5, 0, 0, 7, 9, 11, 13);
 const sample = { durationMs: 2000, hashes: frames };
+
+test('duration bands skip only too-short packs and retain their video records', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bildspur-video-duration-'));
+  const db = openCatalog(':memory:', { shared: true });
+  try {
+    const insert = db.prepare('INSERT INTO videos (id, duration_ms, flags, hashes) VALUES (?, ?, 1, ?)');
+    for (const [id, duration] of [[11, 5000], [50123, 12000], [100124, 20000], [300123, 48000], [300124, 12000]]) {
+      insert.run(id, duration, Buffer.alloc((duration / sampleMs) * 8, 1));
+    }
+    const manifest = exportSharedVideoCatalog(db, dir);
+    assert.equal(manifest.count, 5);
+    assert.deepEqual(manifest.packs.map(pack => [pack.count, pack.maxDurationMs]), [[3, 12000], [1, 48000], [1, 20000]]);
+    const result = selectVideoPacks(manifest.packs, { durationMs: 20000 });
+    assert.equal(result.filtered, 3);
+    const ids = result.packs.flatMap(({ file }) => {
+      const bytes = readFileSync(join(dir, file));
+      return [...iterateVideoPack(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength))].map(record => record.id);
+    });
+    assert.deepEqual(ids, [300123, 100124]);
+    assert.equal(selectVideoPacks(manifest.packs, { durationMs: 2000 }).packs.length, 3);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('shared collection keeps image and video rows separate and exports category video packs', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'bildspur-video-catalog-'));

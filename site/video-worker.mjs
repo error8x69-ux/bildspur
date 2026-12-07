@@ -18,6 +18,7 @@ self.addEventListener('message', async ({ data: { query, packs, excluded = 0, se
       rankVideoContainment(await loadVideoPack(pack), prepared, [], { excluded, flags: pack.flags, limit });
     const coverage = await scanIndexPacks(selected, {
       searchPack,
+      maxDownloads: 8,
       openLane: packSearchLanes(selected, { medium: 'video', query: prepared, excluded }, searchPack),
       compare: compareMatches,
       onProgress: update => {

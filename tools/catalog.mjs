@@ -29,6 +29,7 @@ const sharedSchema = 3;
 const packSize = 125000;
 const sharedPackSize = 50000;
 const sharedPackWindow = 5 * sharedPackSize;
+const videoPackWindow = 4 * sharedPackWindow;
 const archiveSectionCount = 64;
 const archiveIntervalMs = 500;
 const archiveVideoWorkers = 12;
@@ -1452,37 +1453,47 @@ export function exportSharedVideoCatalog(db, out) {
   }
   mkdirSync(out, { recursive: true });
   const packs = [];
-  let rows = [];
-  let packBytes = 0;
-  let maxDurationMs = 0;
+  const durationBatches = new Map();
   let activeFlags;
   let activeShard;
-  function finishPack() {
+  function finishPack({ rows, maxDurationMs }) {
     if (!rows.length) return;
     const bytes = encodeVideoPack(rows);
     const file = packName(bytes, 'v');
     writeCatalogPack(out, file, bytes);
     packs.push({ file, count: rows.length, flags: activeFlags, minId: rows.at(-1).id, maxId: rows[0].id,
       bytes: bytes.byteLength, maxDurationMs });
-    rows = [];
-    packBytes = 0;
-    maxDurationMs = 0;
+  }
+  function finishShard() {
+    for (const batch of durationBatches.values()) finishPack(batch);
+    durationBatches.clear();
   }
 
   let manifest;
   db.exec('BEGIN');
   try {
     for (const row of db.prepare('SELECT id,duration_ms,flags,hashes FROM videos ORDER BY flags,id DESC').iterate()) {
-      const shard = Math.floor(row.id / sharedPackWindow);
+      const shard = Math.floor(row.id / videoPackWindow);
       const bytes = videoRecordBytes + row.hashes.byteLength;
-      if (row.flags !== activeFlags || shard !== activeShard || packBytes + bytes > maxVideoPackBytes) finishPack();
+      if (row.flags !== activeFlags || shard !== activeShard) finishShard();
       activeFlags = row.flags;
       activeShard = shard;
-      rows.push({ id: row.id, durationMs: row.duration_ms, hashes: decodeHashBlob(row.hashes) });
-      packBytes += bytes;
-      maxDurationMs = Math.max(maxDurationMs, row.duration_ms);
+      const duration = row.duration_ms;
+      const tier = duration <= 12_000 ? 0 : duration <= 45_000 ? 1 : 2;
+      let batch = durationBatches.get(tier);
+      if (batch && batch.packBytes + bytes > maxVideoPackBytes) {
+        finishPack(batch);
+        batch = undefined;
+      }
+      if (!batch) {
+        batch = { rows: [], packBytes: 0, maxDurationMs: 0 };
+        durationBatches.set(tier, batch);
+      }
+      batch.rows.push({ id: row.id, durationMs: duration, hashes: decodeHashBlob(row.hashes) });
+      batch.packBytes += bytes;
+      batch.maxDurationMs = Math.max(batch.maxDurationMs, duration);
     }
-    finishPack();
+    finishShard();
     const state = checkpoint(db, 'scan');
     const ascending = checkpoint(db, 'scan_from_oldest');
     const discovery = checkpoint(db, 'video_feed');
