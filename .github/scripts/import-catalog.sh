@@ -23,13 +23,13 @@ db=data/bildspur.sqlite
 if [[ "$mode" == shared ]]; then db=data/bildspur-shared.sqlite; fi
 
 pages=${HISTORY_PAGES:-}
-video_seconds=${VIDEO_SECONDS:-3600}
+video_seconds=${VIDEO_SECONDS:-10800}
 if [[ -n "$pages" && ! "$pages" =~ ^(0|[1-9][0-9]?|100)$ ]]; then
   echo 'history_pages muss eine ganze Zahl zwischen 0 und 100 sein.' >&2
   exit 1
 fi
-if [[ ! "$video_seconds" =~ ^[1-9][0-9]{0,3}$ ]] || (( video_seconds > 3600 )); then
-  echo 'video_seconds muss eine ganze Zahl zwischen 1 und 3600 sein.' >&2
+if [[ ! "$video_seconds" =~ ^[1-9][0-9]{0,4}$ ]] || (( video_seconds > 10800 )); then
+  echo 'video_seconds muss eine ganze Zahl zwischen 1 und 10800 sein.' >&2
   exit 1
 fi
 

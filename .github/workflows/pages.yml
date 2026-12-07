@@ -10,9 +10,9 @@ on:
         type: number
         default: 100
       video_seconds:
-        description: Zeitbudget für den parallelen Archivimport in Sekunden (1-3600)
+        description: Zeitbudget für den parallelen Archivimport in Sekunden (1-10800)
         type: number
-        default: 3600
+        default: 10800
       probe_rate:
         description: Importtempo nach einer etwaigen Pause bei 2 und 3 Anfragen pro Sekunde messen
         type: boolean
@@ -49,7 +49,7 @@ jobs:
     name: Pr0-Archiv importieren
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && !(github.actor == 'github-actions[bot]' && inputs.scheduled_archive) && 150 || 85 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && !(github.actor == 'github-actions[bot]' && inputs.scheduled_archive) && 270 || 205 }}
     permissions:
       contents: write
     outputs:

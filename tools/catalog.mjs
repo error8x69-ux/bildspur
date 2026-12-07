@@ -1852,8 +1852,9 @@ async function main() {
   if (!Number.isInteger(pages) || pages < (archive ? 0 : 1) || pages > 100) {
     throw new Error(`--pages muss zwischen ${archive ? 0 : 1} und 100 liegen.`);
   }
-  if (seconds !== undefined && (!Number.isInteger(seconds) || seconds < 1 || seconds > 3600)) {
-    throw new Error('--seconds muss zwischen 1 und 3600 liegen.');
+  const maxSeconds = archive ? 10800 : 3600;
+  if (seconds !== undefined && (!Number.isInteger(seconds) || seconds < 1 || seconds > maxSeconds)) {
+    throw new Error(`--seconds muss zwischen 1 und ${maxSeconds} liegen.`);
   }
   const file = resolve(project, 'data', shared ? 'bildspur-shared.sqlite' : personal ? 'bildspur-all.sqlite' : 'bildspur.sqlite');
   if (action === 'verify') {
