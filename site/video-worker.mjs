@@ -2,14 +2,17 @@ import { loadVideoPack } from './video-format.mjs';
 import { compareMatches, prepareVideoQuery, rankVideoContainment, selectVideoPacks } from './video-match.mjs';
 import { scanIndexPacks } from './pack-search.mjs';
 import { packSearchLanes } from './parallel-search.mjs';
+import { serverSearch as runServerSearch } from './server-search.mjs';
 
-self.addEventListener('message', async ({ data: { query, packs, excluded = 0 } }) => {
+self.addEventListener('message', async ({ data: { query, packs, excluded = 0, serverSearch } }) => {
   let results = [];
   let scanned = 0;
   let skipped = 0;
   try {
     const prepared = prepareVideoQuery(query);
     if (!prepared) throw new Error('Der Clip braucht mindestens vier nutzbare Einzelbilder mit unterscheidbaren Bildinhalten.');
+    if (serverSearch && await runServerSearch({ medium: 'video', excluded, files: packs.map(pack => pack.file),
+      query: { durationMs: query.durationMs, hashes: Array.from(query.hashes) } }, message => self.postMessage(message))) return;
     const { packs: selected, filtered } = selectVideoPacks(packs, prepared);
     const searchPack = async (pack, limit) =>
       rankVideoContainment(await loadVideoPack(pack), prepared, [], { excluded, flags: pack.flags, limit });

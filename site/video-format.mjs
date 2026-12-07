@@ -93,7 +93,8 @@ export async function loadVideoCatalog({ request = fetch, indexRoot = root } = {
   const response = await request(new URL('manifest.json', indexRoot), { cache: 'no-cache', signal: AbortSignal.timeout(8000) });
   if (response.status === 404) return { format: videoFormat, sampleMs, count: 0, packs: [] };
   if (!response.ok) throw new Error(`Videoindex nicht erreichbar (HTTP ${response.status}).`);
-  return validateVideoCatalog(await response.json(), indexRoot);
+  const manifest = validateVideoCatalog(await response.json(), indexRoot);
+  return response.headers.get('x-bildspur-search') === '1' ? { ...manifest, serverSearch: true } : manifest;
 }
 
 async function decodePack(response, pack, compressed = false) {

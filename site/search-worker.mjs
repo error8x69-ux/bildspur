@@ -3,6 +3,7 @@ import { isPr0PostHost, loadPack, packStride, pr0PostId } from './catalog.mjs';
 import { scanIndexPacks } from './pack-search.mjs';
 import { packSearchLanes } from './parallel-search.mjs';
 import { fingerprintsForSearch } from './query-variants.mjs';
+import { imageSearchPayload, serverSearch } from './server-search.mjs';
 
 const maxBytes = 16 * 1024 ** 2;
 const maxPixels = 25_000_000;
@@ -118,6 +119,8 @@ self.addEventListener('message', async ({ data: request }) => {
     }
     const queries = indexed ? indexed.queries : await fileHash(file, { broad });
     if (packs) {
+      if (request.serverSearch && await serverSearch({ medium: 'image', excluded, files: packs.map(pack => pack.file),
+        queries: imageSearchPayload(queries) }, message => self.postMessage(message))) return;
       const searchPack = async (pack, limit) => {
         const view = pack.file === indexed?.file ? indexed.view : await loadPack(pack);
         return rankRows(view, queries, [], { broad, excluded, flags: pack.flags, stride: packStride(pack), limit });

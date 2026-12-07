@@ -38,6 +38,16 @@ npm start
 
 Öffne `http://127.0.0.1:4173/`. Für die Suche in der lokalen Vorschau kannst du den SFW-Index wie unten beschrieben aufbauen. Bildlinks lädt der Browser direkt von der angegebenen Quelle. Falls die Quelle Browser-Zugriffe von anderen Domains blockiert, funktioniert die Suche über die Bilddatei.
 
+### Suchdienst mit dem veröffentlichten Index starten
+
+```powershell
+npm start -- --published=https://error8x69-ux.github.io/bildspur/
+```
+
+Der Dienst spiegelt die geprüften Fingerabdrücke beim Start nach `data/search-snapshot`. Bei einem Neustart lädt er nur neue oder beschädigte Pakete. Für einen bereits nach `site/` exportierten Index genügt `npm start -- --search`.
+
+Auf `http://127.0.0.1:4173/` verarbeitet der Browser die Suchdatei lokal und sendet nur ihre Fingerabdrücke. Bis zu vier Suchthreads vergleichen den vollständigen Bestand und liefern die besten 36 Treffer. Eine kurze Vorauswahl aus bereits geladenen Bildpaketen kann Treffer vor dem vollständigen Abgleich anzeigen. Die endgültige Rangliste nutzt den exakten Bild- oder Videovergleich. Die GitHub-Pages-Ausgabe kann direkt im Browser suchen.
+
 ## Öffentlichen SFW-Index optional lokal aufbauen
 
 Der Import nutzt die öffentliche [pr0gramm-API](https://pr0.app/api-documentation.html) mit `flags=1`, paginiert ab den neuesten Posts nach hinten und indiziert Standbilder. Die Datenbank unter `data/bildspur.sqlite` enthält Post-IDs, Zeitstempel, Bild-Hashes und den Importfortschritt. Die Originalbilder werden nach der Verarbeitung verworfen.

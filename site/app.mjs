@@ -329,8 +329,9 @@ async function search() {
       tell('Die Suche konnte nicht gestartet werden.');
       stop();
     });
-    if (video) active.postMessage({ query, packs: index.packs, excluded: postId || undefined });
-    else active.postMessage({ file, link, packs: index.packs, sourcePacks });
+    const serverSearch = index.serverSearch === true;
+    if (video) active.postMessage({ query, packs: index.packs, excluded: postId || undefined, serverSearch });
+    else active.postMessage({ file, link, packs: index.packs, sourcePacks, serverSearch });
   } catch (error) {
     if (current !== run) return;
     $('result-status').textContent = 'Suche fehlgeschlagen';

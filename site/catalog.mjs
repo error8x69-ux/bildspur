@@ -77,7 +77,8 @@ export function validateImageCatalog(manifest, indexRoot = root) {
 export async function loadManifest({ request = fetch, indexRoot = root } = {}) {
   const response = await request(new URL('manifest.json', indexRoot), { cache: 'no-cache', signal: AbortSignal.timeout(8000) });
   if (!response.ok) throw new Error(`Index nicht erreichbar (HTTP ${response.status}).`);
-  return validateImageCatalog(await response.json(), indexRoot);
+  const manifest = validateImageCatalog(await response.json(), indexRoot);
+  return response.headers.get('x-bildspur-search') === '1' ? { ...manifest, serverSearch: true } : manifest;
 }
 
 async function openPackCache() {
