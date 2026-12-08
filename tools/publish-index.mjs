@@ -32,6 +32,17 @@ const catalogs = [
   { directory: 'video-index-data', kind: 'video', filePattern: /^v-([a-f0-9]{20})\.bin$/ },
 ];
 
+function readPreviewFiles(dist) {
+  const directory = resolve(dist, 'result-previews');
+  if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return [];
+  return readdirSync(directory).filter(name => /^\d{1,6}\.json$/.test(name)).map(name => {
+    const file = resolve(directory, name);
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.size > 4 * 1024 ** 2) throw new Error('Ungültige Vorschaudatei.');
+    return { file, path: `result-previews/${name}` };
+  });
+}
+
 function assertRepository(repository) {
   const parsed = repositoryPattern.exec(repository);
   if (!parsed) throw new Error('Das GitHub-Repository für die Indexpakete ist ungültig.');
@@ -253,11 +264,11 @@ function verifyShard(file, repository, revision, site, request, wait) {
   return verifyRemote(url, site, request, wait, response => checkPack(response, file), file.shard);
 }
 
-async function publishCatalog(git, refs, scratch, state, images, videos, site, request, wait) {
+async function publishCatalog(git, refs, scratch, state, images, videos, previews, site, request, wait) {
   const file = resolve(scratch, catalogFile);
   const content = `${JSON.stringify({ format: catalogFormat, images, videos, storage: state })}\n`;
   writeFileSync(file, content);
-  const revision = git.prepare(catalogBranch, [{ file, path: catalogFile }]);
+  const revision = git.prepare(catalogBranch, [{ file, path: catalogFile }, ...previews]);
   const previous = refs.get(catalogBranch);
   if (revision !== previous) {
     const url = new URL(`https://raw.githubusercontent.com/${state.repository}/${revision}/${catalogFile}`);
@@ -266,6 +277,13 @@ async function publishCatalog(git, refs, scratch, state, images, videos, site, r
     await verifyRemote(url, site, request, wait, async response => {
       if (await response.text() !== content) throw new Error('Das öffentliche Indexverzeichnis hat sich verändert');
     }, catalogBranch);
+    if (previews.length) {
+      const sample = previews[0];
+      const previewUrl = new URL(`https://raw.githubusercontent.com/${state.repository}/${revision}/${sample.path}`);
+      await verifyRemote(previewUrl, site, request, wait, async response => {
+        if (await response.text() !== readFileSync(sample.file, 'utf8')) throw new Error('Vorschaudatei ist unvollständig.');
+      }, sample.path);
+    }
     await git.push(catalogBranch, revision, previous);
   }
   return revision;
@@ -359,7 +377,7 @@ export async function publishIndex({
     if (bytes > pageLimit) throw new Error('Die statische Ausgabe überschreitet das 1-GB-Limit von GitHub Pages.');
     if (git) {
       catalogRevision = await publishCatalog(git, refs, scratch, state,
-        built[0].manifest, built[1].manifest, pages, request, wait);
+        built[0].manifest, built[1].manifest, readPreviewFiles(dist), pages, request, wait);
     }
     for (const [path, content] of writes) writeFileSync(path, `${JSON.stringify(content)}\n`);
     for (const file of files) unlinkSync(file.file);

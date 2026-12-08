@@ -71,11 +71,9 @@ test('the only search form sends every published pack of the detected media type
   t.mock.method(globalThis, 'fetch', async url => {
     const parsed = new URL(url);
     const path = parsed.pathname;
-    if (path === '/api/items/get') {
-      const id = Number(parsed.searchParams.get('id'));
-      assert.equal(parsed.searchParams.get('flags'), '1');
-      thumbnailRequests.push(id);
-      return Response.json({ items: [{ id, flags: 1, thumb: `2026/12/06/thumbnail-${id}.jpg` }] });
+    if (path.endsWith('/result-previews/0.json')) {
+      thumbnailRequests.push(path);
+      return Response.json({ 33: '2026/12/06/thumbnail-33.jpg', 105: '2026/12/06/thumbnail-105.jpg' });
     }
     if (path.endsWith('/index-data/manifest.json')) {
       return Response.json({ format, audience: 'shared', count: images.length, packs: images,
@@ -128,7 +126,7 @@ test('the only search form sends every published pack of the detected media type
   assert.equal(firstPreview.value, 'https://thumb.pr0.app/2026/12/06/thumbnail-33.jpg');
   firstPreview.node.emit('load');
   assert.equal(firstPreview.node.hidden, false);
-  assert.deepEqual(thumbnailRequests, [33]);
+  assert.equal(thumbnailRequests.length, 1);
   assert.equal(imageCopy.tag, 'button');
   assert.equal(imageCopy.textContent, 'Text kopieren');
   assert.deepEqual(clipboard, []);
@@ -152,7 +150,7 @@ test('the only search form sends every published pack of the detected media type
   const [videoLink, videoCopy] = nodes.get('result-items').children[0].children[0].children;
   assert.equal(videoLink.href, 'https://pr0.app/new/105?t=12.5');
   assert.equal((await thumbnailReady.promise).value, 'https://thumb.pr0.app/2026/12/06/thumbnail-105.jpg');
-  assert.deepEqual(thumbnailRequests, [33, 105]);
+  assert.equal(thumbnailRequests.length, 1);
   await videoCopy.emit('click');
   assert.equal(clipboard.at(-1), 'rep0st du Hurensohn\nhttps://pr0.app/new/105');
   clipboardDenied = true;

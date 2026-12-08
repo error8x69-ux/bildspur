@@ -137,6 +137,9 @@ test('distributed archives publish immutable pack URLs and keep the active data 
   const repo = fixture(t);
   const image = new Uint8Array(rowBytes * 8);
   const generated = repo.generate(image, clip);
+  const previews = '{"33":"2018/06/13/example.jpg"}\n';
+  mkdirSync(join(repo.dist, 'result-previews'));
+  writeFileSync(join(repo.dist, 'result-previews', '0.json'), previews);
   const first = await repo.publish('https://demo.github.io/bildspur');
   repo.activate(first);
   assert.equal(first.count, 2);
@@ -147,6 +150,7 @@ test('distributed archives publish immutable pack URLs and keep the active data 
   assert.deepEqual(imagePack.remote, { repository, revision: first.mounts[branch] });
   assert.deepEqual(repo.show(imagePack.remote.revision, `index-data/${imagePack.file}`), Buffer.from(image));
   const live = JSON.parse(repo.show(repo.revision(catalogBranch), 'catalog.json').toString('utf8'));
+  assert.equal(repo.show(first.catalogRevision, 'result-previews/0.json').toString('utf8'), previews);
   assert.equal(first.catalogRevision, repo.revision(catalogBranch));
   assert.equal(live.format, 'bildspur-published-index-1');
   assert.deepEqual(live.images, JSON.parse(readFileSync(generated[0].manifestFile, 'utf8')));

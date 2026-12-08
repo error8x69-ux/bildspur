@@ -13,6 +13,9 @@ import { ArchivePausedError, atArchiveDispatch, createArchiveFetch } from './arc
 import { archiveRateProbeSeconds, createArchiveRateProbe } from './archive-rate-probe.mjs';
 import { expandArchiveSectionPlan } from './archive-section-plan.mjs';
 import { requireVideoTools, sampleVideo } from './video-import.mjs';
+import { exportPublicPreviews, fillPublicPreviews, rememberPublicPreviews } from './public-previews.mjs';
+import recoveredPreviews from './preview-recovered.json' with { type: 'json' };
+import { thumbOrigin, validPreviewPath } from '../site/preview-paths.mjs';
 
 const project = fileURLToPath(new URL('../', import.meta.url));
 const source = 'https://pr0.app/api/items/get';
@@ -47,6 +50,9 @@ const transientVideoFailures = new Set(['http', 'processing']);
 function prepareSharedMediaTables(db) {
   db.exec('BEGIN IMMEDIATE');
   try {
+    db.exec('CREATE TABLE IF NOT EXISTS public_previews (id INTEGER PRIMARY KEY, path TEXT)');
+    const seedPreview = db.prepare('INSERT OR IGNORE INTO public_previews(id, path) VALUES (?, ?)');
+    for (const [id, path] of Object.entries(recoveredPreviews)) seedPreview.run(Number(id), path);
     if (!db.prepare('PRAGMA table_info(features)').all().some(column => column.name === 'crop_views')) {
       db.exec(`ALTER TABLE features ADD COLUMN crop_views BLOB CHECK (
         crop_views IS NULL OR (typeof(crop_views) = 'blob' AND length(crop_views) = ${cropBlobBytes})
@@ -232,14 +238,14 @@ export function createPersonalAccess(input, request = fetch) {
   }
 
   return {
-    async verify(deadline) {
+    async verify(deadline, flags = allFlags) {
       verified = false;
       const age = await json('/api/user/ageVerified', deadline);
       if (age?.verified !== true) throw new Error('Die pr0gramm-Sitzung ist ungültig oder das Konto ist nicht altersverifiziert.');
       const policy = await json('/api/user/getExcludedFlags', deadline);
       if (!Array.isArray(policy?.excludedFlags)) throw new Error('Die Kategoriefreigaben des Kontos konnten nicht geprüft werden.');
       const now = Date.now();
-      if (policy.excludedFlags.some(entry => isPr0Flags(entry?.flag) && Number(entry.validUntil) * 1000 > now)) {
+      if (policy.excludedFlags.some(entry => isPr0Flags(entry?.flag) && (entry.flag & flags) && Number(entry.validUntil) * 1000 > now)) {
         throw new Error('Das pr0gramm-Konto schließt derzeit mindestens eine Kategorie aus.');
       }
       verified = true;
@@ -248,8 +254,10 @@ export function createPersonalAccess(input, request = fetch) {
       if (!verified) throw new Error('Die pr0gramm-Sitzung muss vor dem Import geprüft werden.');
       return api(url, deadline);
     },
-    async image(url, flags, deadline, accept = 'image/*') {
-      const expectedOrigin = accept === 'video/*' ? videoOrigins.includes(url.origin) || url.origin === videoRedirectOrigin : url.origin === mediaOrigin;
+    async image(url, flags, deadline, accept = 'image/*', thumbnail = false) {
+      const expectedOrigin = thumbnail
+        ? url.origin === thumbOrigin && validPreviewPath(url.pathname.slice(1)) && !url.search && !url.hash
+        : accept === 'video/*' ? videoOrigins.includes(url.origin) || url.origin === videoRedirectOrigin : url.origin === mediaOrigin;
       if (!verified || !expectedOrigin || url.username || url.password) {
         throw new Error('Unerwartete Herkunft für die pr0gramm-Medienquelle.');
       }
@@ -559,6 +567,7 @@ function queueArchivePageVideos(db, videos, { access, now }) {
 }
 
 async function prepareImagePage(db, items, { shared, categorized, scope, floor = 0, onQueuedVideos, ...options }) {
+  if (shared) rememberPublicPreviews(db, items);
   const hasRow = db.prepare('SELECT 1 FROM features WHERE id = ?');
   const images = [];
   const videos = [];
@@ -1779,7 +1788,8 @@ export async function runArchiveImport(db, {
     const deadline = probe
       ? AbortSignal.any([probeStop.signal, AbortSignal.timeout(importSeconds * 1000)])
       : verificationDeadline;
-    await runArchiveCrawlers(db, { access, decode, videoDecode, deadline, pages, seconds: importSeconds, videoPages, archiveWorkers, report });
+    await runArchiveCrawlers(db, { access, decode, videoDecode, deadline, pages, seconds: importSeconds, videoPages, archiveWorkers, report,
+      ...(pages && !probe && importSeconds >= 300 ? { previewAccess: createPublicAccess(paced) } : {}) });
     if (getResumeAt() > Date.now()) logPause(getResumeAt());
     if (deadline.reason?.name === 'TimeoutError') report('Zeitbudget erreicht. Der nächste Lauf setzt am gespeicherten Stand fort.');
   } finally {
@@ -1787,7 +1797,7 @@ export async function runArchiveImport(db, {
   }
 }
 
-async function runArchiveCrawlers(db, { access, decode, videoDecode, deadline, pages, seconds, videoPages, archiveWorkers, report }) {
+async function runArchiveCrawlers(db, { access, decode, videoDecode, deadline, pages, seconds, videoPages, archiveWorkers, report, previewAccess }) {
   const scope = archiveScope(access);
   const activity = getVideoActivity(db);
   const { batchReplies, exactReplies } = activity;
@@ -1825,11 +1835,16 @@ async function runArchiveCrawlers(db, { access, decode, videoDecode, deadline, p
     }
   }
   const crawlers = Promise.allSettled(sweeps);
+  const previews = previewAccess && fillPublicPreviews(db, async id => (await readImageFeed(db, {
+    categorized: true, access: previewAccess, now: Date.now, deadline,
+  }, 'id', id)).items, deadline, Math.max(1, Math.min(128, Math.floor(seconds / 80))))
+    .then(count => { if (count) report(`${count} öffentliche Vorschaubildpfade ergänzt.`); })
+    .catch(error => { if (!deadline.aborted && catalogImportResumeAt(db) <= Date.now()) report(`Vorschaubild-Abgleich unterbrochen: ${error.message}`); });
   const videos = runVideoWorker(db, {
     access, deadline, pages: scope ? 0 : videoPages ?? (legacyVideoGap ? 100 : 0), seconds, delay: 0,
     verified: true, externalProducer: crawlers, videoJobs, videoDecode, workers: archiveVideoWorkers, preferMetadata: true,
   });
-  const [crawlOutcomes, videoOutcomes] = await Promise.all([crawlers, Promise.allSettled([videos])]);
+  const [crawlOutcomes, videoOutcomes] = await Promise.all([crawlers, Promise.allSettled([videos]), previews]);
   const outcomes = [...crawlOutcomes, ...videoOutcomes];
   const names = ['Archivimport neu → alt', ...(pages ? ascending.map(entry => entry.label) : []), 'Videoimport'];
   for (const [index, outcome] of outcomes.entries()) {
@@ -1899,6 +1914,7 @@ async function main() {
           const out = resolve(project, 'site/index-data');
           const result = shared ? exportSharedCatalog(db, out) : exportCatalog(db, out);
           console.log(`${result.count} Bild-Hashes in ${result.packs.length} Indexdateien exportiert.`);
+          if (shared) exportPublicPreviews(db, resolve(project, 'site/result-previews'));
         }
         if (medium === 'images') return;
         const videoOut = resolve(project, 'site/video-index-data');

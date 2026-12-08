@@ -4,3 +4,4 @@
 *.bildspur
 /site/index-data/p-*.bin
 /site/video-index-data/v-*.bin
+/site/result-previews/

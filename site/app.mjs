@@ -211,7 +211,7 @@ function displayResultThumbnail(placeholder, source) {
   image.src = source;
 }
 
-function showResults(matches, video = false, previews = false) {
+function showResults(matches, video = false, previews = false, localPreviews = false) {
   stopResultPreviews?.();
   stopResultPreviews = undefined;
   const fragment = document.createDocumentFragment();
@@ -248,11 +248,12 @@ function showResults(matches, video = false, previews = false) {
       const holder = document.createElement('span');
       const placeholder = document.createElement('span');
       holder.className = 'result-thumbnail';
-      const eligible = match.flags === undefined || match.flags === publicFlags;
+      const flags = match.flags ?? publicFlags;
+      const eligible = flags === publicFlags || localPreviews;
       placeholder.textContent = eligible ? 'Vorschau wird geladen …' : 'Vorschau auf pr0gramm';
       holder.append(placeholder);
       link.append(holder);
-      if (eligible) targets.set(placeholder, match.id);
+      if (eligible) targets.set(placeholder, { id: match.id, flags, local: localPreviews });
     }
     link.append(copy);
     button.className = 'copy-result';
@@ -343,7 +344,7 @@ async function search() {
         return;
       }
       const matches = data.results ?? [];
-      showResults(matches, video, data.type === 'done');
+      showResults(matches, video, data.type === 'done', index.localPreviews === true);
       if (data.type === 'error') {
         $('result-status').textContent = data.scanned ? `Suche unvollständig · ${amount.format(data.scanned)} geprüft` : 'Suche fehlgeschlagen';
         tell(data.message);

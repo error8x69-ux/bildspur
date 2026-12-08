@@ -78,7 +78,8 @@ export async function loadManifest({ request = fetch, indexRoot = root } = {}) {
   const response = await request(new URL('manifest.json', indexRoot), { cache: 'no-cache', signal: AbortSignal.timeout(8000) });
   if (!response.ok) throw new Error(`Index nicht erreichbar (HTTP ${response.status}).`);
   const manifest = validateImageCatalog(await response.json(), indexRoot);
-  return response.headers.get('x-bildspur-search') === '1' ? { ...manifest, serverSearch: true } : manifest;
+  return { ...manifest, ...(response.headers.get('x-bildspur-search') === '1' ? { serverSearch: true } : {}),
+    ...(response.headers.get('x-bildspur-local-previews') === '1' ? { localPreviews: true } : {}) };
 }
 
 async function openPackCache() {

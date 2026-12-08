@@ -48,6 +48,8 @@ Der Dienst spiegelt die geprüften Fingerabdrücke beim Start nach `data/search-
 
 Auf `http://127.0.0.1:4173/` verarbeitet der Browser die Suchdatei lokal und sendet nur ihre Fingerabdrücke. Bis zu vier Suchthreads vergleichen den vollständigen Bestand und liefern die besten 36 Treffer. Eine kurze Vorauswahl aus bereits geladenen Bildpaketen kann Treffer vor dem vollständigen Abgleich anzeigen. Die endgültige Rangliste nutzt den exakten Bild- oder Videovergleich. Die GitHub-Pages-Ausgabe kann direkt im Browser suchen.
 
+Für Vorschaubilder aus eingeschränkten Kategorien kann der lokale Dienst die eigene altersverifizierte pr0gramm-Sitzung aus `BILDSPUR_PREVIEW_SESSION` verwenden. Der Dienst beginnt die Abfrage erst nach der Prüfung der Kategorie beim jeweiligen Abruf. Vorschaudaten aus einer Sitzung werden nur am lokalen Anschluss bereitgestellt.
+
 ## Öffentlichen SFW-Index optional lokal aufbauen
 
 Der Import nutzt die öffentliche [pr0gramm-API](https://pr0.app/api-documentation.html) mit `flags=1`, paginiert ab den neuesten Posts nach hinten und indiziert Standbilder. Die Datenbank unter `data/bildspur.sqlite` enthält Post-IDs, Zeitstempel, Bild-Hashes und den Importfortschritt. Die Originalbilder werden nach der Verarbeitung verworfen.
